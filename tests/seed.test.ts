@@ -25,30 +25,31 @@ afterAll(async () => {
   await c.end();
 });
 
+// Other test files create quizzes and games of their own, so checks are scoped to seeded rows (seed_key).
 describe("seed: data volume", () => {
   it("has 5 hosts with 3–5 quizzes each, 10 questions per quiz", async () => {
     const hosts = await c.query<{ id: number; n: string }>(
-      "SELECT h.id, count(q.id)::text AS n FROM hosts h LEFT JOIN quizzes q ON q.owner_id = h.id GROUP BY h.id",
+      "SELECT h.id, count(q.id)::text AS n FROM hosts h LEFT JOIN quizzes q ON q.owner_id = h.id AND q.seed_key IS NOT NULL GROUP BY h.id",
     );
     expect(hosts.rows).toHaveLength(5);
     for (const h of hosts.rows) {
       expect(Number(h.n)).toBeGreaterThanOrEqual(3);
       expect(Number(h.n)).toBeLessThanOrEqual(5);
     }
-    const perQuiz = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM questions GROUP BY quiz_id");
+    const perQuiz = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM questions q JOIN quizzes z ON z.id = q.quiz_id WHERE z.seed_key IS NOT NULL GROUP BY q.quiz_id");
     expect(perQuiz.rows.every((r) => r.n === "10")).toBe(true);
   });
 
   it("has 10 public quizzes", async () => {
-    const r = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM quizzes WHERE is_public");
+    const r = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM quizzes WHERE is_public AND seed_key IS NOT NULL");
     expect(Number(r.rows[0]?.n)).toBe(10);
   });
 
   it("has 50 finished games with ~2 000 answers", async () => {
-    const g = await c.query<{ n: string; finished: string }>("SELECT count(*)::text AS n, count(*) FILTER (WHERE status = 'finished')::text AS finished FROM games");
+    const g = await c.query<{ n: string; finished: string }>("SELECT count(*)::text AS n, count(*) FILTER (WHERE status = 'finished')::text AS finished FROM games WHERE seed_key IS NOT NULL");
     expect(Number(g.rows[0]?.n)).toBe(50);
     expect(Number(g.rows[0]?.finished)).toBe(50);
-    const a = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM answers");
+    const a = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM answers a JOIN games g ON g.id = a.game_id WHERE g.seed_key IS NOT NULL");
     const n = Number(a.rows[0]?.n);
     expect(n).toBeGreaterThanOrEqual(1800);
     expect(n).toBeLessThanOrEqual(2200);
@@ -86,7 +87,7 @@ describe("seed: idempotency", () => {
 describe("seed: correctness", () => {
   it("every question is valid for its kind (2–4 options single, 3–5 order, time 5–120 s)", async () => {
     const rows = await c.query<{ kind: QuestionDef["kind"]; text: string; options: string[]; correct: QuestionDef["correct"]; time_limit_sec: number; image_url: string | null }>(
-      "SELECT kind, text, options, correct, time_limit_sec, image_url FROM questions",
+      "SELECT q.kind, q.text, q.options, q.correct, q.time_limit_sec, q.image_url FROM questions q JOIN quizzes z ON z.id = q.quiz_id WHERE z.seed_key IS NOT NULL",
     );
     const kinds = new Set<string>();
     for (const r of rows.rows) {

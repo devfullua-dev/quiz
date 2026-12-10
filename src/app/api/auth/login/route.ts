@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { seeOther } from "@/lib/http";
 import { getHost } from "@/lib/domain/hosts";
 import { log } from "@/lib/log";
 import { encodeSession, newSessionId, SESSION_COOKIE, sessionCookieOptions } from "@/lib/session";
@@ -20,12 +21,12 @@ export async function POST(req: Request): Promise<NextResponse> {
   if (!host) {
     log.warn("auth.login_rejected", { hostId: String(raw ?? "") });
     if (isJson) return NextResponse.json({ error: "Невідомий ведучий" }, { status: 400 });
-    return NextResponse.redirect(new URL("/login?error=1", req.url), 303);
+    return seeOther("/login?error=1");
   }
   const sid = newSessionId();
   const token = encodeSession({ hostId: host.id, name: host.name, sid });
   log.info("auth.login", { host: host.id, sid });
-  const res = isJson ? NextResponse.json({ host: { id: host.id, name: host.name } }) : NextResponse.redirect(new URL("/", req.url), 303);
+  const res = isJson ? NextResponse.json({ host: { id: host.id, name: host.name } }) : seeOther("/");
   res.cookies.set(SESSION_COOKIE, token, sessionCookieOptions());
   return res;
 }

@@ -85,7 +85,7 @@ describe("login / me / logout routes", () => {
     fd.set("hostId", String(hosts[0]?.id));
     const res = await login(new Request("http://localhost/api/auth/login", { method: "POST", body: fd }));
     expect(res.status).toBe(303);
-    expect(res.headers.get("location")).toBe("http://localhost/");
+    expect(res.headers.get("location")).toBe("/");
   });
 
   it("two hosts logged in at once each see only themselves; a new login gets a new session id", async () => {
