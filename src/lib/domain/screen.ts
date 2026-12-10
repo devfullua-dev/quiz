@@ -143,6 +143,17 @@ export async function screenState(code: string, nowMs: number): Promise<ScreenVi
   };
 }
 
+/** Game id behind a screen code (the running game, else the latest finished one). */
+export async function screenGameId(code: string): Promise<number | null> {
+  if (!/^\d{6}$/.test(code)) return null;
+  const rows = await db.read<{ id: number }>(
+    "screen.game_id",
+    "SELECT id FROM games WHERE code = $1 ORDER BY (status <> 'finished') DESC, created_at DESC LIMIT 1",
+    [code],
+  );
+  return rows[0]?.id ?? null;
+}
+
 /** Standard competition ranking (1, 2, 2, 4): equal scores share a place. */
 export async function topPlayers(gameId: number, limit: number): Promise<LeaderRow[]> {
   return db.read<LeaderRow>(

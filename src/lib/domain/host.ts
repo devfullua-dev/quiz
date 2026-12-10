@@ -1,3 +1,4 @@
+import { publishGame } from "../bus";
 import { db, type Q } from "../db";
 import { log } from "../log";
 import type { HostSession } from "../session";
@@ -193,6 +194,7 @@ async function claimLease(s: HostSession, gameId: number, controllerId: string, 
 export async function takeControl(s: HostSession, gameId: number, controllerId: string, nowMs: number): Promise<StepResult> {
   const ok = await claimLease(s, gameId, controllerId, true, nowMs);
   if (!ok) return denied(s, gameId, "take_control", "not_found");
+  publishGame(gameId, "activity"); // the previous console learns at once that it lost control
   const r = await readGame(s, gameId);
   return { ok: true, version: Number(r?.state_version ?? 0) };
 }
@@ -303,6 +305,7 @@ export async function hostStep(s: HostSession, gameId: number, step: HostStep, n
   }
   if (!rows[0]) return denied(s, gameId, step, "stale");
   log.info("game.step", { host: s.hostId, sid: s.sid, game: gameId, step: target, idx: target === "finish" ? undefined : view.currentIdx + (step === "start" || step === "next" ? 1 : 0) });
+  publishGame(gameId, "state");
   return { ok: true, version: Number(rows[0].v) };
 }
 
@@ -336,19 +339,45 @@ export async function autoFinish(gameId: number, nowMs: number): Promise<boolean
      SELECT id FROM g`,
     [gameId, nowMs, AUTO_FINISH_MS],
   );
-  if (rows[0]) log.info("game.auto_finished", { game: gameId, reason: "inactive" });
+  if (rows[0]) {
+    log.info("game.auto_finished", { game: gameId, reason: "inactive" });
+    publishGame(gameId, "state");
+  }
   return rows.length > 0;
 }
 
 /** Sweep for all inactive games (also done lazily on every read of a game's state). */
-export async function finishInactiveGames(nowMs: number): Promise<number[]> {
-  const rows = await db.read<{ id: number }>(
-    "game.inactive_list",
-    "SELECT id FROM games WHERE status <> 'finished' AND last_host_action_at < to_timestamp(($1::bigint - $2::bigint) / 1000.0) ORDER BY id LIMIT 500",
+export async function finishInactiveGames(nowMs: number, limit = 200): Promise<number[]> {
+  const peek = await db.read<{ id: number }>(
+    "game.inactive_peek",
+    "SELECT id FROM games WHERE status <> 'finished' AND last_host_action_at < to_timestamp(($1::bigint - $2::bigint) / 1000.0) LIMIT 1",
     [nowMs, AUTO_FINISH_MS],
   );
-  const done: number[] = [];
-  for (const r of rows) if (await autoFinish(r.id, nowMs)) done.push(r.id);
+  if (peek.length === 0) return [];
+  // Several instances sweep at once: SKIP LOCKED splits the work, the status check makes it once.
+  const done = await db.tx("game.auto_finish_sweep", async (q) => {
+    const rows = await q.write<{ id: number }>(
+      "game.auto_finish_batch",
+      `WITH due AS (
+         SELECT id FROM games WHERE status <> 'finished' AND last_host_action_at < to_timestamp(($1::bigint - $2::bigint) / 1000.0)
+         ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED
+       ), g AS (
+         UPDATE games SET status = 'finished', finished_at = to_timestamp($1 / 1000.0), finish_reason = 'inactive', join_open = false,
+                question_deadline_at = NULL, paused_at = NULL, paused_remaining_ms = NULL, paused_from = NULL, state_version = state_version + 1
+         WHERE id IN (SELECT id FROM due) AND status <> 'finished'
+         RETURNING id, current_idx
+       ), e AS (
+         UPDATE game_questions gq SET ended_at = to_timestamp($1 / 1000.0) FROM g WHERE gq.game_id = g.id AND gq.idx = g.current_idx AND gq.ended_at IS NULL
+       )
+       SELECT id FROM g`,
+      [nowMs, AUTO_FINISH_MS, limit],
+    );
+    return rows.map((r) => r.id);
+  });
+  for (const id of done) {
+    log.info("game.auto_finished", { game: id, reason: "inactive", by: "sweep" });
+    publishGame(id, "state");
+  }
   return done;
 }
 
@@ -361,6 +390,7 @@ export async function setJoinOpen(s: HostSession, gameId: number, open: boolean,
   );
   if (!rows[0]) return denied(s, gameId, open ? "open_join" : "close_join", (await readGame(s, gameId)) ? "not_controller" : "not_found");
   log.info("game.step", { host: s.hostId, sid: s.sid, game: gameId, step: open ? "open_join" : "close_join" });
+  publishGame(gameId, "state");
   return { ok: true, version: Number(rows[0].v) };
 }
 
@@ -385,6 +415,7 @@ export async function kickPlayer(s: HostSession, gameId: number, playerId: numbe
     return denied(s, gameId, "kick", !r ? "not_found" : r.controller_id !== controllerId ? "not_controller" : "not_allowed", { player: playerId });
   }
   log.info("game.step", { host: s.hostId, sid: s.sid, game: gameId, step: "kick", player: playerId });
+  publishGame(gameId, "state");
   return { ok: true, version: Number(rows[0].v) };
 }
 

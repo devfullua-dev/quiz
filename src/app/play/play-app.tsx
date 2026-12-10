@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AnswerResult, PlayerView, PublicQuestion } from "@/sim/contract";
 import type { AnswerPayload } from "@/lib/domain/questions";
 import { AnswerText, KIND_LABEL } from "../answer-view";
+import { coalesce, useLive } from "../live";
 
 /**
  * Phone page. Kept in localStorage: a random device id (the same phone returns as the same
@@ -15,7 +16,6 @@ import { AnswerText, KIND_LABEL } from "../answer-view";
 const DEVICE_KEY = "quiz-device";
 const SESSION_KEY = "quiz-play";
 const PENDING_KEY = "quiz-play-pending";
-const POLL_MS = 1000;
 const RETRY_MS = 1500;
 
 interface Session {
@@ -107,12 +107,16 @@ export function PlayApp({ initialCode }: { initialCode: string }) {
     }
   }, [session, leave]);
 
+  // Live signals (SSE) make the phone switch at once; polling is the safety net.
+  const live = useLive(session ? "/api/play/events" : null, session ? { authorization: `Bearer ${session.token}` } : null, load);
+
   useEffect(() => {
     if (!session) return;
-    const first = setTimeout(load, 0);
-    const t = setInterval(load, POLL_MS);
+    const reload = coalesce(load);
+    const first = setTimeout(reload, 0);
+    const t = setInterval(reload, live.pollMs);
     const onVisible = () => {
-      if (document.visibilityState === "visible") void load();
+      if (document.visibilityState === "visible") void reload();
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -120,7 +124,7 @@ export function PlayApp({ initialCode }: { initialCode: string }) {
       clearInterval(t);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [session, load]);
+  }, [session, load, live.pollMs]);
 
   if (!ready) return <p className="muted">Завантаження…</p>;
   if (!session) {

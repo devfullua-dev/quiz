@@ -68,4 +68,6 @@ export async function closeRedis(): Promise<void> {
   const r = g.__quizRedis;
   g.__quizRedis = undefined;
   if (r) r.disconnect();
+  const { closeBus } = await import("./bus"); // the bus holds its own pub/sub connections
+  await closeBus();
 }

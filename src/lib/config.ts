@@ -23,5 +23,7 @@ export const config = {
   dbPoolSize: () => num("DB_POOL_SIZE", 25),
   /** Separate small pool for long exports (CSV): a slow download never starves the game. */
   exportPoolSize: () => num("EXPORT_POOL_SIZE", 3),
+  /** Redis channel prefix of the live bus (pub/sub ignores the DB index, so tests use their own). */
+  busPrefix: () => process.env.BUS_PREFIX ?? "quiz:game:",
   cookieSecure: () => process.env.COOKIE_SECURE === "true",
 };

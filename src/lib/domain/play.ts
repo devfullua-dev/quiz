@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { AnswerResult, JoinResult, PlayerView, PublicQuestion, QuestionResult } from "../../sim/contract";
+import { publishGame } from "../bus";
 import { db, isUniqueViolation } from "../db";
 import { log } from "../log";
 import { isLimited, recordFailure } from "../ratelimit";
@@ -7,6 +8,7 @@ import { cleanName, effectivePhase, judgeTime, nameKey, parsePayload, revealAnsw
 import { evaluate, type CorrectKey, type QuestionKind } from "./questions";
 import { AUTO_FINISH_MS, autoFinish } from "./host";
 import { score } from "./scoring";
+import { closeIfAllAnswered } from "./timers";
 
 /**
  * Participant side of a game: join by code + name, state polling, answers.
@@ -76,6 +78,7 @@ export async function joinGame(input: unknown, ctx: { nowMs: number; ip: string 
     const id = ins[0]?.id;
     if (id === undefined) return { ok: false, error: "closed", message: "Вхід до гри закрито ведучим" };
     log.info("join.ok", { game: g.id, player: id });
+    publishGame(g.id, "activity");
     return { ok: true, playerId: id, token, name };
   } catch (e) {
     if (!isUniqueViolation(e)) throw e;
@@ -257,7 +260,8 @@ export async function submitAnswer(token: string, input: unknown, ctx: { nowMs: 
   const clientElapsed = typeof b.clientElapsedMs === "number" && Number.isFinite(b.clientElapsedMs) ? Math.round(b.clientElapsedMs) : null;
   if (typeof idx !== "number" || !Number.isInteger(idx) || idx < 0 || !requestId) return { status: "rejected", reason: "invalid" };
 
-  return db.tx("play.answer", async (q) => {
+  let accepted: { game: number; idx: number } | null = null;
+  const out = await db.tx("play.answer", async (q): Promise<AnswerResult | null> => {
     const rows = await q.read<AnswerRow>("play.answer_lookup", ANSWER_SQL, [hashToken(token), idx]);
     const r = rows[0];
     if (!r) return null;
@@ -304,6 +308,21 @@ export async function submitAnswer(token: string, input: unknown, ctx: { nowMs: 
     );
     if (saved.length === 0) return { status: "duplicate" };
     log.info("answer.accepted", { ...base, note: verdict.note, elapsedMs, clientElapsedMs: clientElapsed, points: s.points, streak: s.streak });
+    accepted = { game: r.game_id, idx };
     return { status: "accepted" };
   });
+  // After COMMIT: tell the host and the screen, and end the question if this was the last answer.
+  const done = accepted as { game: number; idx: number } | null;
+  if (done) {
+    publishGame(done.game, "activity");
+    await closeIfAllAnswered(done.game, done.idx, ctx.nowMs);
+  }
+  return out;
+}
+
+/** The game a participant token belongs to (for the live connection). */
+export async function playerGame(token: string): Promise<{ gameId: number; playerId: number } | null> {
+  const rows = await db.read<{ game_id: number; id: number }>("play.token_game", "SELECT game_id, id FROM players WHERE token_hash = $1", [hashToken(token)]);
+  const r = rows[0];
+  return r ? { gameId: r.game_id, playerId: r.id } : null;
 }

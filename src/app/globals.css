@@ -159,3 +159,9 @@ main.screen .tag { background: #2e2c5c; color: #d9d6ff; font-size: 1rem; }
 .leaders li.top1 { background: #8a6d00; }
 .leaders li.top2 { background: #5b6272; }
 .leaders li.top3 { background: #7a4a22; }
+
+/* live connection indicator */
+.live-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-left: auto; }
+.live-dot.on { background: #1e7a35; }
+.live-dot.degraded { background: #d08a00; }
+.live-dot.off { background: #b3261e; }

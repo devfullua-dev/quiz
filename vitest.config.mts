@@ -21,6 +21,8 @@ export default defineConfig({
       STORAGE_WRITE_DELAY_MS: "3",
       LOG_SILENT: "true",
       INSTANCE_ID: "test",
+      BUS_PREFIX: "quiz-test:game:",
+      WORKER: "off",
       SESSION_SECRET: "test-secret",
     },
   },

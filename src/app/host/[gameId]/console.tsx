@@ -4,8 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type { HostGameView, HostStep } from "@/lib/domain/host";
 import { AnswerText, KIND_LABEL } from "../../answer-view";
-
-const POLL_MS = 1000;
+import { coalesce, useLive } from "../../live";
 
 const STEP_LABEL: Record<HostStep, string> = {
   start: "Почати гру",
@@ -62,17 +61,21 @@ export function HostConsole({ initial }: { initial: HostGameView }) {
     return () => clearTimeout(t);
   }, [initial.id]);
 
+  const live = useLive(cid ? `/api/host/games/${initial.id}/events` : null, null, load);
+
   useEffect(() => {
     if (!cid) return;
-    const first = setTimeout(load, 0);
-    const poll = setInterval(load, POLL_MS);
+    const reload = coalesce(load);
+    const first = setTimeout(reload, 0);
+    // also the controller-lease heartbeat: never slower than every 5 s
+    const poll = setInterval(reload, Math.min(live.pollMs, 4000));
     const tick = setInterval(() => setNow(performance.now()), 200);
     return () => {
       clearTimeout(first);
       clearInterval(poll);
       clearInterval(tick);
     };
-  }, [load, cid]);
+  }, [load, cid, live.pollMs]);
 
   async function post(path: string, body?: unknown, confirmText?: string) {
     if (!cid) return;
@@ -118,6 +121,7 @@ export function HostConsole({ initial }: { initial: HostGameView }) {
           </p>
         </div>
         <div className="code-box" aria-label="Код гри">
+          <span className={`live-dot ${live.connected ? (live.bus === "redis" ? "on" : "degraded") : "off"}`} title={liveTitle(live.connected, live.bus)} />
           <span className="muted small">Код для входу на /play</span>
           <strong data-testid="game-code">{view.code}</strong>
         </div>
@@ -211,6 +215,11 @@ export function HostConsole({ initial }: { initial: HostGameView }) {
       </section>
     </div>
   );
+}
+
+function liveTitle(connected: boolean, bus: string | null): string {
+  if (!connected) return "Живе з'єднання відновлюється — оновлення щосекунди";
+  return bus === "redis" ? "Живі оновлення" : "Redis недоступний — оновлення щосекунди";
 }
 
 function phaseLabel(p: HostGameView["phase"]): string {

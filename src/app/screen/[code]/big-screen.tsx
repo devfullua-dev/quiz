@@ -3,8 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ScreenView } from "@/lib/domain/screen";
 import { AnswerText, KIND_LABEL } from "../../answer-view";
-
-const POLL_MS = 1000;
+import { coalesce, useLive } from "../../live";
 
 /** Projector view: code and lobby, the running question with a timer, results and the top 10. */
 export function BigScreen({ initial }: { initial: ScreenView }) {
@@ -26,19 +25,22 @@ export function BigScreen({ initial }: { initial: ScreenView }) {
     }
   }, [initial.code]);
 
+  const live = useLive(`/api/screen/${initial.code}/events`, null, load);
+
   useEffect(() => {
+    const reload = coalesce(load);
     const first = setTimeout(() => {
       setOrigin(window.location.origin);
-      void load();
+      void reload();
     }, 0);
-    const poll = setInterval(load, POLL_MS);
+    const poll = setInterval(reload, live.pollMs);
     const tick = setInterval(() => setNow(performance.now()), 200);
     return () => {
       clearTimeout(first);
       clearInterval(poll);
       clearInterval(tick);
     };
-  }, [load]);
+  }, [load, live.pollMs]);
 
   const remainingMs = deadline === null || now === 0 ? view.remainingMs : Math.max(0, deadline - now);
   const q = view.question;
