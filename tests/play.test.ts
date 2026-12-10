@@ -6,7 +6,7 @@ import { POST as joinRoute } from "../src/app/api/play/join/route";
 import { GET as stateRoute } from "../src/app/api/play/state/route";
 import { POST as gamesRoute } from "../src/app/api/games/route";
 import { GET as hostStateRoute } from "../src/app/api/host/games/[id]/route";
-import { POST as startRoute } from "../src/app/api/host/games/[id]/start/route";
+import { POST as stepRoute } from "../src/app/api/host/games/[id]/step/route";
 import { closePool } from "../src/lib/db";
 import { ANSWER_GRACE_MS, cleanName, effectivePhase, judgeTime, nameKey, parsePayload } from "../src/lib/domain/engine";
 import { createGameFromQuiz, displayOrder } from "../src/lib/domain/games";
@@ -19,6 +19,7 @@ import type { PlayerView } from "../src/sim/contract";
 import { cookieFor, req } from "./helpers/route-api";
 
 const url = process.env.TEST_DATABASE_URL as string;
+const CTL = "console-test";
 let c: Client;
 let A: HostSession;
 let B: HostSession;
@@ -202,17 +203,19 @@ describe("joining by code and name", () => {
   it("closed joining refuses new participants but lets the same phone back in", async () => {
     const g = await makeGame();
     const p = await join(g.code, "Ліна");
-    expect((await setJoinOpen(A, g.id, false)).ok).toBe(true);
+    await hostGameState(A, g.id, Date.now(), CTL); // the console takes the controller lease
+    expect((await setJoinOpen(A, g.id, false, Date.now(), CTL)).ok).toBe(true);
     expect(await joinGame({ code: g.code, name: "Новий", deviceId: dev() }, { nowMs: Date.now(), ip: ip() })).toMatchObject({ ok: false, error: "closed" });
     expect((await join(g.code, "Ліна", p.deviceId)).playerId).toBe(p.playerId);
-    expect((await setJoinOpen(B, g.id, true)).ok).toBe(false); // not their game
+    expect((await setJoinOpen(B, g.id, true, Date.now(), CTL)).ok).toBe(false); // not their game
   });
 
   it("a removed participant sees it on the phone and cannot return from that device", async () => {
     const g = await makeGame();
     const p = await join(g.code, "Хуліган");
-    expect((await kickPlayer(B, g.id, p.playerId)).ok).toBe(false);
-    expect((await kickPlayer(A, g.id, p.playerId)).ok).toBe(true);
+    await hostGameState(A, g.id, Date.now(), CTL);
+    expect((await kickPlayer(B, g.id, p.playerId, Date.now(), CTL)).ok).toBe(false);
+    expect((await kickPlayer(A, g.id, p.playerId, Date.now(), CTL)).ok).toBe(true);
     expect((await state(p.token, Date.now())).phase).toBe("kicked");
     expect(await joinGame({ code: g.code, name: "Хуліган", deviceId: p.deviceId }, { nowMs: Date.now(), ip: ip() })).toMatchObject({ ok: false, error: "banned" });
     expect(await joinGame({ code: g.code, name: "Тихий", deviceId: p.deviceId }, { nowMs: Date.now(), ip: ip() })).toMatchObject({ ok: false, error: "banned" });
@@ -451,8 +454,10 @@ describe("host steps (lobby and basic flow)", () => {
     const ctx = { params: Promise.resolve({ id: String(g.id) }) };
     expect((await hostStateRoute(req(`/api/host/games/${g.id}`, { cookie: cookieFor(A) }), ctx)).status).toBe(200);
     expect((await hostStateRoute(req(`/api/host/games/${g.id}`, { cookie: cookieFor(B) }), { params: Promise.resolve({ id: String(g.id) }) })).status).toBe(403);
-    expect((await startRoute(req(`/api/host/games/${g.id}/start`, { method: "POST", cookie: cookieFor(B) }), { params: Promise.resolve({ id: String(g.id) }) })).status).toBe(404);
-    expect((await startRoute(req(`/api/host/games/${g.id}/start`, { method: "POST" }), { params: Promise.resolve({ id: String(g.id) }) })).status).toBe(401);
+    const start = (cookie?: string) =>
+      stepRoute(req(`/api/host/games/${g.id}/step`, { method: "POST", cookie, body: JSON.stringify({ step: "start" }), headers: { "x-controller-id": "console-b-1" } }), { params: Promise.resolve({ id: String(g.id) }) });
+    expect((await start(cookieFor(B))).status).toBe(404);
+    expect((await start()).status).toBe(401);
 
     const quiz = await makeQuiz(A);
     const form = new FormData();

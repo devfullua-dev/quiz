@@ -233,6 +233,11 @@ function Game({ session, view, offline, shownAt, deadline, reload, onLeave }: Ga
           });
           if (res.status >= 500) throw new Error("server");
           const r = res.status === 401 ? null : ((await res.json()) as AnswerResult);
+          if (r?.status === "rejected" && r.reason === "paused") {
+            // Tapped before the host paused: keep it and send again once the game resumes.
+            await new Promise((ok) => setTimeout(ok, RETRY_MS));
+            continue;
+          }
           localStorage.removeItem(PENDING_KEY);
           setSending(null);
           if (r?.status === "rejected") setAnswerNote(r.reason === "too_late" ? "Відповідь надійшла запізно — не зараховано." : "Відповідь не прийнято.");

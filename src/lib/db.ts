@@ -24,7 +24,7 @@ interface Executor {
   query<T extends Row>(sql: string, params?: unknown[]): Promise<{ rows: T[]; rowCount: number | null }>;
 }
 
-const g = globalThis as unknown as { __quizPool?: Pool };
+const g = globalThis as unknown as { __quizPool?: Pool; __quizExportPool?: Pool };
 
 export function pool(): Pool {
   if (!g.__quizPool) {
@@ -40,10 +40,27 @@ export function pool(): Pool {
   return g.__quizPool;
 }
 
+/** Dedicated pool for streaming exports (see `streamRows`). */
+export function exportPool(): Pool {
+  if (!g.__quizExportPool) {
+    g.__quizExportPool = new Pool({
+      connectionString: config.databaseUrl(),
+      max: config.exportPoolSize(),
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 10_000,
+      application_name: `quiz-export-${config.instanceId()}`,
+    });
+    g.__quizExportPool.on("error", (e) => log.error("db.export_pool_error", { error: e.message }));
+  }
+  return g.__quizExportPool;
+}
+
 export async function closePool(): Promise<void> {
   const p = g.__quizPool;
+  const e = g.__quizExportPool;
   g.__quizPool = undefined;
-  if (p) await p.end();
+  g.__quizExportPool = undefined;
+  await Promise.all([p?.end(), e?.end()]);
 }
 
 export function delayFor(op: StorageOp): number {
@@ -125,6 +142,35 @@ export const db: Q & { tx<T>(name: string, fn: (q: Q) => Promise<T>): Promise<T>
     }
   },
 };
+
+/**
+ * Stream a large result in batches through a server-side cursor on the EXPORT pool:
+ * memory stays O(batch) whatever the size, and each FETCH is a logged read paying the read latency.
+ * Stopping the iteration early (client went away) closes the cursor and releases the connection.
+ */
+export async function* streamRows<T extends Row>(name: string, sql: string, params: readonly unknown[], batch = 500): AsyncGenerator<T[], void, void> {
+  const client = await exportPool().connect();
+  const ex: Executor = client;
+  const started = performance.now();
+  let total = 0;
+  let done = false;
+  try {
+    await client.query("BEGIN READ ONLY");
+    await run(ex, "read", `${name}.declare`, `DECLARE export_cur NO SCROLL CURSOR FOR ${sql}`, params, name);
+    for (;;) {
+      const rows = await run<T>(ex, "read", `${name}.fetch`, `FETCH ${Math.max(1, Math.floor(batch))} FROM export_cur`, undefined, name);
+      total += rows.length;
+      if (rows.length > 0) yield rows;
+      if (rows.length < batch) break;
+    }
+    await client.query("COMMIT");
+    done = true;
+  } finally {
+    if (!done) await client.query("ROLLBACK").catch(() => undefined);
+    client.release();
+    log.info("storage.stream", { query: name, rows: total, ms: Math.round(performance.now() - started), result: done ? "complete" : "aborted" });
+  }
+}
 
 export function pgCode(e: unknown): string | undefined {
   if (typeof e === "object" && e !== null && "code" in e) {

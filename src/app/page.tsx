@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import Link from "next/link";
 import { requireHost } from "@/lib/auth";
 import { listMyQuizzes } from "@/lib/domain/quizzes";
+import { listMyGames } from "@/lib/domain/report";
 import { Nav } from "./nav";
 
 export const dynamic = "force-dynamic";
@@ -10,7 +11,7 @@ const dateFmt = new Intl.DateTimeFormat("uk-UA", { dateStyle: "medium", timeStyl
 
 export default async function HomePage({ searchParams }: { searchParams: Promise<{ cannotStart?: string }> }) {
   const host = await requireHost();
-  const quizzes = await listMyQuizzes(host.hostId);
+  const [quizzes, games] = await Promise.all([listMyQuizzes(host.hostId), listMyGames(host.hostId)]);
   const cannotStart = Number((await searchParams).cannotStart ?? 0);
   return (
     <>
@@ -57,6 +58,24 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
             ))}
           </ul>
         )}
+
+        <h2 className="section-title">Мої ігри</h2>
+        {games.length === 0 ? <p className="muted">Ігор ще не було.</p> : null}
+        <table className="table" data-testid="my-games">
+          <tbody>
+            {games.map((g) => (
+              <tr key={g.id}>
+                <td>{g.title || "Без назви"}</td>
+                <td className="muted">{dateFmt.format(new Date(g.createdAt))}</td>
+                <td>{g.players} учасн.</td>
+                <td>{g.status === "finished" ? "завершена" : <strong>триває · код {g.code}</strong>}</td>
+                <td>
+                  {g.status === "finished" ? <Link href={`/games/${g.id}`}>Звіт</Link> : <Link href={`/host/${g.id}`}>Пульт</Link>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </main>
     </>
   );

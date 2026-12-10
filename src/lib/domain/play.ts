@@ -5,6 +5,7 @@ import { log } from "../log";
 import { isLimited, recordFailure } from "../ratelimit";
 import { cleanName, effectivePhase, judgeTime, nameKey, parsePayload, revealAnswer, type GameStatus } from "./engine";
 import { evaluate, type CorrectKey, type QuestionKind } from "./questions";
+import { AUTO_FINISH_MS, autoFinish } from "./host";
 import { score } from "./scoring";
 
 /**
@@ -118,6 +119,7 @@ interface StateRow {
   answered_count: number;
   rank: number;
   gap: number | null;
+  last_action_ms: string;
 }
 
 const STATE_SQL = `
@@ -125,6 +127,7 @@ SELECT p.id AS pid, p.name AS pname, p.score AS pscore, p.kicked_at IS NOT NULL 
        g.id AS game_id, g.status, g.join_open, g.current_idx, g.question_count, g.state_version::text,
        (extract(epoch FROM g.question_deadline_at) * 1000)::bigint::text AS deadline_ms,
        (extract(epoch FROM g.question_started_at) * 1000)::bigint::text AS started_ms,
+       (extract(epoch FROM g.last_host_action_at) * 1000)::bigint::text AS last_action_ms,
        gq.kind, gq.text, gq.options, gq.correct, gq.time_limit_sec, gq.image_url,
        v.player_id IS NOT NULL AS viewed, a.points AS a_points, a.is_correct AS a_correct,
        (SELECT count(*)::int FROM players o WHERE o.game_id = g.id AND o.kicked_at IS NULL) AS active_players,
@@ -141,9 +144,13 @@ WHERE p.token_hash = $1`;
 
 /** null = unknown token (the phone must join again). */
 export async function playerState(token: string, nowMs: number): Promise<PlayerView | null> {
-  const rows = await db.read<StateRow>("play.state", STATE_SQL, [hashToken(token)]);
-  const r = rows[0];
-  if (!r) return null;
+  let rows = await db.read<StateRow>("play.state", STATE_SQL, [hashToken(token)]);
+  const first = rows[0];
+  if (!first) return null;
+  if (first.status !== "finished" && nowMs - Number(first.last_action_ms) > AUTO_FINISH_MS && (await autoFinish(first.game_id, nowMs))) {
+    rows = await db.read<StateRow>("play.state", STATE_SQL, [hashToken(token)]);
+  }
+  const r = rows[0] ?? first;
   const base = { version: Number(r.state_version), playerName: r.pname, questionCount: r.question_count, joinOpen: r.join_open };
   if (r.kicked) {
     return { ...base, phase: "kicked", question: null, remainingMs: null, answered: false, score: 0, result: null };

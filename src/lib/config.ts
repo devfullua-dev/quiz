@@ -21,5 +21,7 @@ export const config = {
   writeDelayMs: () => num("STORAGE_WRITE_DELAY_MS", DEFAULT_WRITE_DELAY_MS),
   logStorage: () => (process.env.LOG_STORAGE ?? "true") !== "false",
   dbPoolSize: () => num("DB_POOL_SIZE", 25),
+  /** Separate small pool for long exports (CSV): a slow download never starves the game. */
+  exportPoolSize: () => num("EXPORT_POOL_SIZE", 3),
   cookieSecure: () => process.env.COOKIE_SECURE === "true",
 };
