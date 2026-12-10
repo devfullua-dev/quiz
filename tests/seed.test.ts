@@ -112,7 +112,7 @@ describe("seed: correctness", () => {
     expect(dupNames.rowCount).toBe(0);
     const dupAnswers = await c.query("SELECT player_id FROM answers GROUP BY player_id, idx HAVING count(*) > 1");
     expect(dupAnswers.rowCount).toBe(0);
-    const perGame = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM players GROUP BY game_id");
+    const perGame = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM players p JOIN games g ON g.id = p.game_id WHERE g.seed_key IS NOT NULL GROUP BY p.game_id");
     expect(perGame.rows.every((r) => Number(r.n) >= 3 && Number(r.n) <= 5)).toBe(true);
   });
 
@@ -124,6 +124,7 @@ describe("seed: correctness", () => {
       `SELECT a.player_id, a.idx, a.payload, a.is_correct, a.points, a.streak, a.elapsed_ms, gq.kind, gq.options, gq.correct, gq.time_limit_sec,
               a.shown_at, a.received_at, gq.deadline_at
        FROM answers a JOIN game_questions gq ON gq.game_id = a.game_id AND gq.idx = a.idx
+       JOIN games g ON g.id = a.game_id WHERE g.seed_key IS NOT NULL
        ORDER BY a.player_id, a.idx`,
     );
     const prevByPlayer = new Map<number, { idx: number; streak: number }>();

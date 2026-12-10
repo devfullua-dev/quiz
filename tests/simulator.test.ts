@@ -138,7 +138,7 @@ describe("HTTP transport uses the participant endpoints", () => {
     const fetchFn = async (url: string, init?: RequestInit) => {
       calls.push({ url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body: init?.body ? JSON.parse(String(init.body)) : null });
       if (url.endsWith(PLAY_ROUTES.join)) return Response.json({ playerId: 1, token: "t", name: "Аня" });
-      if (url.endsWith(PLAY_ROUTES.state)) return Response.json({ version: 1, phase: "lobby", questionCount: 10, question: null, remainingMs: null, answered: false, score: 0 });
+      if (url.endsWith(PLAY_ROUTES.state)) return Response.json({ version: 1, phase: "lobby", playerName: "Аня", questionCount: 10, question: null, remainingMs: null, answered: false, score: 0, result: null, joinOpen: true });
       return Response.json({ status: "accepted" });
     };
     const t = new HttpTransport("http://lb", fetchFn);

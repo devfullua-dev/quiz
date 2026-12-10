@@ -258,7 +258,9 @@ export class Bot {
       if (this.stopped()) return;
       if (willDrop) this.goOffline(); // the tap happens while the phone has no network
       const reactionMs = Date.now() - appearedAt;
-      const submit = (isDouble: boolean) => this.submit(token, q.idx, payload, reactionMs, late, isDouble);
+      // Monotonic time the question was on this screen before the tap (what a phone can measure).
+      const clientElapsedMs = reactionMs;
+      const submit = (isDouble: boolean) => this.submit(token, q.idx, payload, reactionMs, clientElapsedMs, late, isDouble);
       if (double) await Promise.all([submit(false), submit(true)]);
       else await submit(false);
     })();
@@ -269,14 +271,14 @@ export class Bot {
     }
   }
 
-  private async submit(token: string, idx: number, payload: AnswerPayload, reactionMs: number, intendedLate: boolean, double: boolean): Promise<void> {
+  private async submit(token: string, idx: number, payload: AnswerPayload, reactionMs: number, clientElapsedMs: number, intendedLate: boolean, double: boolean): Promise<void> {
     const requestId = `${this.o.deviceId}:${idx}:${++this.seq}`;
     const clientTs = this.clientNow();
     const sentAt = Date.now();
     // Same requestId for every retry: the server must store at most one answer.
     for (let attempt = 0; attempt < 200 && !this.stopped(); attempt++) {
       try {
-        const res = await this.net(() => this.o.transport.answer(token, { idx, payload, requestId, clientTs }));
+        const res = await this.net(() => this.o.transport.answer(token, { idx, payload, requestId, clientTs, clientElapsedMs }));
         this.stats.answers.push({ idx, requestId, status: res.status, reason: res.reason, reactionMs, clientTs, sentAt, intendedLate, double, attempts: attempt + 1 });
         return;
       } catch (e) {

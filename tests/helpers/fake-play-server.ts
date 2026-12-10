@@ -70,6 +70,9 @@ export class FakePlayServer implements PlayTransport {
     return {
       version: this.version,
       phase: this.phase,
+      playerName: p.name,
+      result: null,
+      joinOpen: true,
       questionCount: this.questions.length,
       question: running ? { idx: this.idx, kind: q.kind, text: q.text, options: q.options, timeLimitSec: this.questionMs / 1000, imageUrl: null } : null,
       remainingMs: running ? Math.max(0, this.deadline - Date.now()) : null,

@@ -1,3 +1,4 @@
+import type { RevealedAnswer } from "../lib/domain/engine";
 import type { AnswerPayload, QuestionKind } from "../lib/domain/questions";
 
 /**
@@ -6,12 +7,14 @@ import type { AnswerPayload, QuestionKind } from "../lib/domain/questions";
  *
  *   POST /api/play/join    { code, name, deviceId }                 -> JoinResult
  *   GET  /api/play/state   Authorization: Bearer <token>            -> PlayerView
- *   POST /api/play/answer  { idx, payload, requestId, clientTs }    -> AnswerResult
+ *   POST /api/play/answer  { idx, payload, requestId, clientTs, clientElapsedMs } -> AnswerResult
  *
- * Time trust boundary: the client never tells the server "how fast" it was. `clientTs` is sent
- * for diagnostics only (logged to detect clock skew); the server measures elapsed time itself
- * from the moment it delivered the question to this participant. The client counts down with
- * `remainingMs` (server-relative), never with its own wall clock.
+ * Time trust boundary: points are based on the time the SERVER measures from delivering the
+ * question to this participant until the answer arrives. `clientTs` (phone wall clock) is only
+ * logged to detect clock skew. `clientElapsedMs` (phone MONOTONIC time from seeing the question to
+ * the tap) is used only to decide whether an answer that arrived within the 5 s network grace was
+ * tapped in time; it can never extend the window past deadline + 5 s nor raise the score.
+ * The client counts down with `remainingMs` (server-relative), never with its wall clock.
  */
 export type Phase = "lobby" | "question" | "reveal" | "paused" | "finished" | "kicked";
 
@@ -35,10 +38,26 @@ export interface PublicQuestion {
   imageUrl: string | null;
 }
 
+/** Shown after a question ends (never while it is running). */
+export interface QuestionResult {
+  idx: number;
+  answered: boolean;
+  correct: boolean;
+  points: number;
+  score: number;
+  /** 1-based place among active participants (ties share a place). */
+  rank: number;
+  players: number;
+  /** Points behind the next higher score; null when first. */
+  gapToNext: number | null;
+  correctAnswer: RevealedAnswer;
+}
+
 export interface PlayerView {
   /** Monotonic state version of the game; changes on every transition. */
   version: number;
   phase: Phase;
+  playerName: string;
   questionCount: number;
   question: PublicQuestion | null;
   /** Server-relative time left for the current question (null when not running). */
@@ -46,6 +65,9 @@ export interface PlayerView {
   /** Whether THIS participant already has an accepted answer for the current question. */
   answered: boolean;
   score: number;
+  /** Result of the last finished question (phase reveal / finished). */
+  result: QuestionResult | null;
+  joinOpen: boolean;
 }
 
 export interface AnswerRequest {
@@ -55,6 +77,8 @@ export interface AnswerRequest {
   requestId: string;
   /** Client wall clock (ms). Diagnostics only — never used for scoring or deadlines. */
   clientTs: number;
+  /** Phone monotonic ms from the question appearing to the tap (see the note above). */
+  clientElapsedMs?: number;
 }
 
 export type AnswerStatus = "accepted" | "duplicate" | "rejected";

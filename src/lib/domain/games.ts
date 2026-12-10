@@ -15,6 +15,25 @@ export type CreateGameResult =
 
 const CODE_ATTEMPTS = 8;
 
+/**
+ * Items of an `order` question are shown to participants shuffled — never in the correct order
+ * (the editor stores them in the correct order). The answer key is remapped to display indexes.
+ */
+export function displayOrder(kind: QuestionDef["kind"], options: string[], correct: QuestionDef["correct"]): { options: string[]; correct: QuestionDef["correct"] } {
+  if (kind !== "order" || !Array.isArray(correct) || options.length < 2) return { options, correct };
+  const n = options.length;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const perm = Array.from({ length: n }, (_, i) => i);
+    for (let i = n - 1; i > 0; i--) {
+      const j = randomInt(0, i + 1);
+      [perm[i], perm[j]] = [perm[j] as number, perm[i] as number];
+    }
+    const remapped = correct.map((orig) => perm.indexOf(orig));
+    if (remapped.some((d, i) => d !== i)) return { options: perm.map((i) => options[i] as string), correct: remapped };
+  }
+  return { options: [...options].reverse(), correct: correct.map((orig) => n - 1 - orig) };
+}
+
 export function randomGameCode(): string {
   return String(randomInt(0, 1_000_000)).padStart(6, "0");
 }
@@ -53,18 +72,22 @@ async function createInTx(q: Q, s: HostSession, quizId: number, code: string): P
     .filter((p) => p.errors.length > 0);
   if (problems.length > 0) return { ok: false, reason: "invalid", problems };
 
+  const snapshot = questions.map((r, idx) => {
+    const shown = displayOrder(r.kind, r.options, r.correct);
+    return { idx, kind: r.kind, text: r.text, options: shown.options, correct: shown.correct, time_limit_sec: r.time_limit_sec, image_url: r.image_url };
+  });
   const ins = await q.write<{ id: number }>(
     "games.create_insert",
     `WITH g AS (
        INSERT INTO games (quiz_id, host_id, title, code, question_count)
        VALUES ($1, $2, $3, $4, $5) RETURNING id
      ), snap AS (
-       INSERT INTO game_questions (game_id, idx, source_question_id, kind, text, options, correct, time_limit_sec, image_url)
-       SELECT g.id, (row_number() OVER (ORDER BY q.position) - 1)::int, q.id, q.kind, q.text, q.options, q.correct, q.time_limit_sec, q.image_url
-       FROM questions q, g WHERE q.quiz_id = $1
+       INSERT INTO game_questions (game_id, idx, kind, text, options, correct, time_limit_sec, image_url)
+       SELECT g.id, x.idx, x.kind::question_kind, x.text, x.options, x.correct, x.time_limit_sec, x.image_url
+       FROM g, jsonb_to_recordset($6::jsonb) AS x(idx int, kind text, text text, options jsonb, correct jsonb, time_limit_sec int, image_url text)
      )
      SELECT id FROM g`,
-    [quizId, s.hostId, rows[0]?.title ?? "", code, questions.length],
+    [quizId, s.hostId, rows[0]?.title ?? "", code, questions.length, JSON.stringify(snapshot)],
   );
   const gameId = ins[0]?.id as number;
   log.info("game.created", { host: s.hostId, quiz: quizId, game: gameId, questions: questions.length });

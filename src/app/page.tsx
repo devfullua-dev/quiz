@@ -8,9 +8,10 @@ export const dynamic = "force-dynamic";
 
 const dateFmt = new Intl.DateTimeFormat("uk-UA", { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Kyiv" });
 
-export default async function HomePage() {
+export default async function HomePage({ searchParams }: { searchParams: Promise<{ cannotStart?: string }> }) {
   const host = await requireHost();
   const quizzes = await listMyQuizzes(host.hostId);
+  const cannotStart = Number((await searchParams).cannotStart ?? 0);
   return (
     <>
       <Nav host={host} />
@@ -25,6 +26,7 @@ export default async function HomePage() {
             <button className="btn primary" type="submit">+ Нова вікторина</button>
           </form>
         </header>
+        {cannotStart ? <p className="warn" role="alert">Гру не запущено: у вікторині є незавершені питання.</p> : null}
         {quizzes.length === 0 ? (
           <p>
             Поки що порожньо. Створіть вікторину або <Link href="/explore">скопіюйте публічну</Link>.
@@ -42,7 +44,15 @@ export default async function HomePage() {
                   {q.copiedFrom ? " · копія публічної" : ""}
                 </p>
                 {q.invalidCount > 0 ? <p className="warn">Незавершених питань: {q.invalidCount} — гру не можна запустити, доки їх не виправлено.</p> : null}
-                <Link className="btn" href={`/quiz/${q.id}/edit`}>Редагувати</Link>
+                <div className="row">
+                  <Link className="btn" href={`/quiz/${q.id}/edit`}>Редагувати</Link>
+                  {q.invalidCount === 0 && q.questionCount > 0 ? (
+                    <form method="post" action="/api/games">
+                      <input type="hidden" name="quizId" value={q.id} />
+                      <button className="btn primary" type="submit">Запустити гру</button>
+                    </form>
+                  ) : null}
+                </div>
               </li>
             ))}
           </ul>

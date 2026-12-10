@@ -45,12 +45,14 @@ export async function runSimulation(o: SimulationOptions): Promise<SimulationRep
   const mix = o.mix ?? [PROFILES.fast, PROFILES.average, PROFILES.slow, PROFILES.flaky];
   const names = o.names ?? DEFAULT_NAMES;
   const maxSkew = o.maxClockSkewMs ?? 5 * 60_000;
+  // Device ids are unique per run: a rerun against the same game must not "resume" old bots.
+  const runId = Date.now().toString(36);
   const bots = Array.from({ length: o.bots }, (_, i) =>
     new Bot({
       transport: o.transport,
       code: o.code,
       name: pick(r, names),
-      deviceId: `sim-${o.seed ?? 1}-${i}`,
+      deviceId: `sim-${o.seed ?? 1}-${runId}-${String(i).padStart(5, "0")}`,
       profile: mix[i % mix.length] as BotProfile,
       rand: rng((o.seed ?? 1) * 100_003 + i),
       clockSkewMs: int(r, -maxSkew, maxSkew),

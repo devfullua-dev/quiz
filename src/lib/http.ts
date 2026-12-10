@@ -40,3 +40,15 @@ export async function readJson(req: Request): Promise<unknown> {
 export function createKey(v: unknown): string | null {
   return typeof v === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(v) ? v : null;
 }
+
+/** Participant token from `Authorization: Bearer <token>`. */
+export function bearer(req: Request): string | null {
+  const h = req.headers.get("authorization") ?? "";
+  const m = /^Bearer ([A-Za-z0-9_-]{16,128})$/.exec(h);
+  return m?.[1] ?? null;
+}
+
+/** Server clock for decisions made while rendering a Server Component. */
+export function serverNow(): number {
+  return Date.now();
+}
