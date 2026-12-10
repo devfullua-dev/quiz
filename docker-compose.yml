@@ -1,0 +1,107 @@
+name: quiz
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://quiz:quiz@postgres:5432/quiz
+  REDIS_URL: redis://redis:6379
+  SESSION_SECRET: ${SESSION_SECRET:-compose-demo-secret-change-me}
+  STORAGE_READ_DELAY_MS: ${STORAGE_READ_DELAY_MS:-150}
+  STORAGE_WRITE_DELAY_MS: ${STORAGE_WRITE_DELAY_MS:-250}
+  LOG_STORAGE: ${LOG_STORAGE:-true}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-40}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: quiz
+      POSTGRES_PASSWORD: quiz
+      POSTGRES_DB: quiz
+    command: ["postgres", "-c", "max_connections=300"]
+    ports: ["${POSTGRES_PORT:-5441}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quiz -d quiz"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["${REDIS_PORT:-6391}:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: migrations + idempotent seed. App instances start only after it succeeds.
+  migrate:
+    build: .
+    image: quiz-app:latest
+    command: ["node", "dist-scripts/setup.mjs"]
+    environment:
+      <<: *app-env
+      INSTANCE_ID: migrate
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  app1:
+    image: quiz-app:latest
+    environment:
+      <<: *app-env
+      INSTANCE_ID: app1
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  app2:
+    image: quiz-app:latest
+    environment:
+      <<: *app-env
+      INSTANCE_ID: app2
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_started }
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes: ["./nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["${APP_PORT:-8091}:80"]
+    depends_on:
+      app1: { condition: service_started }
+      app2: { condition: service_started }
+    restart: unless-stopped
+
+  # Bot participants for a running game (same HTTP endpoints as /play). Not started by default:
+  #   SIM_CODE=123456 SIM_BOTS=50 docker compose --profile sim up simulator
+  simulator:
+    image: quiz-app:latest
+    profiles: ["sim"]
+    command: ["node", "dist-scripts/simulator.mjs"]
+    environment:
+      DATABASE_URL: postgres://quiz:quiz@postgres:5432/quiz
+      BASE_URL: http://lb
+      SIM_CODE: ${SIM_CODE:-}
+      SIM_BOTS: ${SIM_BOTS:-20}
+      SIM_ORACLE: ${SIM_ORACLE:-true}
+    depends_on:
+      app1: { condition: service_healthy }
+      app2: { condition: service_healthy }
+    restart: "no"
+
+volumes:
+  pgdata:
