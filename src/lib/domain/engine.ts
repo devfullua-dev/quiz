@@ -74,20 +74,28 @@ export type TimeVerdict =
  *  - arrived by the deadline (server clock)                      -> accept;
  *  - arrived within the 5 s grace window                         -> accept only if the phone's
  *    MONOTONIC timer (immune to wall-clock skew) shows the tap happened before the deadline, and
- *    that claim is physically possible (not more time than really passed since the question was
- *    shown, not negative);
+ *    that claim is physically possible (not negative, not longer than really passed since the
+ *    first delivery);
  *  - arrived later than deadline + 5 s                           -> reject, whatever the phone says
  *    (a phone whose clock lags cannot stretch the window);
  *  - correct answers already revealed (everyone answered)        -> reject.
+ *
+ * Everything is in WALL time. The phone's timer starts when ITS tab shows the question: at the first
+ * delivery, or later if the tab was reloaded (performance.now() restarts; a reload after a pause has
+ * not run through that pause). The server does not know which, so it takes the earliest possible
+ * start, the first delivery: the tap was then at or after firstDelivery + claim, and an honest tap
+ * before the deadline always passes. A lie can win at most the 5 s window, never speed points
+ * (those are timed by the server).
  */
 export function judgeTime(i: {
   receivedMs: number;
   /** First delivery to this participant, in GAME time (shifted forward by every pause after it). */
   shownMs: number;
+  /** Wall-clock deadline (a resume moves it by the pause). */
   deadlineMs: number;
-  /** Phone's monotonic time from seeing the question to the tap — it keeps running through a pause. */
+  /** Phone's monotonic time from its tab showing the question to the tap (runs through a pause). */
   clientElapsedMs: number | null;
-  /** Total pause after the delivery: turns the phone's claim into game time. */
+  /** Total pause after the first delivery: shownMs - pausedMs is that delivery in wall time. */
   pausedMs?: number;
   revealed: boolean;
 }): TimeVerdict {
@@ -95,10 +103,12 @@ export function judgeTime(i: {
   if (i.receivedMs <= i.deadlineMs) return { accept: true, note: "in_time" };
   if (i.receivedMs > i.deadlineMs + ANSWER_GRACE_MS) return { accept: false, note: "after_grace" };
   if (i.clientElapsedMs === null) return { accept: false, note: "no_elapsed_claim" };
-  const gameElapsedClaim = i.clientElapsedMs - (i.pausedMs ?? 0);
-  const realElapsed = i.receivedMs - i.shownMs; // game time since delivery (shown_at was shifted by the pauses)
-  if (gameElapsedClaim < 0 || gameElapsedClaim > realElapsed + ELAPSED_TOLERANCE_MS) return { accept: false, note: "implausible_elapsed" };
-  if (i.shownMs + gameElapsedClaim > i.deadlineMs) return { accept: false, note: "tapped_after_deadline" };
+  const firstShownWallMs = i.shownMs - (i.pausedMs ?? 0);
+  const sinceFirstDelivery = i.receivedMs - firstShownWallMs;
+  if (i.clientElapsedMs < 0 || i.clientElapsedMs > sinceFirstDelivery + ELAPSED_TOLERANCE_MS) {
+    return { accept: false, note: "implausible_elapsed" };
+  }
+  if (firstShownWallMs + i.clientElapsedMs > i.deadlineMs) return { accept: false, note: "tapped_after_deadline" };
   return { accept: true, note: "grace" };
 }
 

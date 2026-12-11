@@ -8,6 +8,7 @@ import { hostGameState, hostStep, type HostStep } from "../src/lib/domain/host";
 import { joinGame, playerState, submitAnswer } from "../src/lib/domain/play";
 import type { QuestionDef } from "../src/lib/domain/questions";
 import { gameReport, toReportQuestion } from "../src/lib/domain/report";
+import { viewsIdle } from "../src/lib/domain/views";
 import { screenState } from "../src/lib/domain/screen";
 import { closeRedis } from "../src/lib/redis";
 import type { HostSession } from "../src/lib/session";
@@ -63,6 +64,12 @@ const answerRow = async (token: string) =>
     [token],
   )).rows[0];
 
+const pausedMsOf = async (token: string) =>
+  (await c.query<{ paused_ms: number }>(
+    "SELECT v.paused_ms FROM question_views v JOIN players p ON p.id = v.player_id WHERE p.token_hash = encode(sha256($1::bytea), 'hex')",
+    [token],
+  )).rows[0]?.paused_ms;
+
 // =================================================================== speed points
 
 describe("speed points cannot be bought by fetching the question late", () => {
@@ -114,7 +121,7 @@ describe("speed points cannot be bought by fetching the question late", () => {
 // =================================================================== pause and the network grace
 
 describe("pause does not break the +5 s network grace", () => {
-  it("judgeTime: the phone's monotonic timer includes the pause; the server subtracts it", () => {
+  it("judgeTime works in wall time: a timer that ran through the pause and one restarted by a reload both pass", () => {
     // delivered at game time 0 (shifted by an 8 s pause), deadline 20 s, tap at 19.5 s game time, arrival 21.5 s
     const base = { receivedMs: 21_500, shownMs: 0, deadlineMs: 20_000, revealed: false };
     expect(judgeTime({ ...base, clientElapsedMs: 19_500 + 8000, pausedMs: 8000 })).toEqual({ accept: true, note: "grace" });
@@ -123,7 +130,28 @@ describe("pause does not break the +5 s network grace", () => {
     // still strict: tapped after the deadline, or claiming more time than really passed
     expect(judgeTime({ ...base, clientElapsedMs: 20_500 + 8000, pausedMs: 8000 })).toEqual({ accept: false, note: "tapped_after_deadline" });
     expect(judgeTime({ ...base, clientElapsedMs: 30_000 + 8000, pausedMs: 8000 })).toEqual({ accept: false, note: "implausible_elapsed" });
-    expect(judgeTime({ ...base, clientElapsedMs: 5000, pausedMs: 8000 })).toEqual({ accept: false, note: "implausible_elapsed" });
+    // a tab reloaded after the pause restarts its timer: a claim shorter than the pause is honest, not impossible
+    expect(judgeTime({ ...base, clientElapsedMs: 5000, pausedMs: 8000 })).toEqual({ accept: true, note: "grace" });
+    expect(judgeTime({ ...base, clientElapsedMs: -1, pausedMs: 8000 })).toEqual({ accept: false, note: "implausible_elapsed" });
+  });
+
+  it("regression: question seen before a pause, tab reloaded after it (the phone's timer restarts), tapped 0.5 s before the end -> accepted", async () => {
+    const g = await makeGame();
+    const p = await join(g.code, "Перезавантажила");
+    const T = Date.now();
+    await hostGameState(A, g.id, T, CTL);
+    await step(g, "start", T);
+    await playerState(p, T); // first delivery before the pause
+    await viewsIdle(); // "shown at" is written in batches: it must be in the DB before the pause
+    await step(g, "pause", T + 5000);
+    await step(g, "resume", T + 13_000); // 8 s pause
+    const deadline = T + 28_000; // 20 s + the 8 s pause
+    const reload = deadline - 3000; // shortly before the end: the new tab's timer (2.5 s at the tap) < the pause (8 s)
+    await playerState(p, reload); // the reloaded tab gets the question again: performance.now() starts from here
+    const tap = deadline - 500;
+    const r = await submitAnswer(p, { idx: 0, payload: choice(1), requestId: "reload", clientElapsedMs: tap - reload }, { nowMs: deadline + 1500 });
+    expect(r).toEqual({ status: "accepted" });
+    expect((await answerRow(p))?.accept_note).toBe("grace");
   });
 
   it("end to end: tapped 0.5 s before the end, arrived 1.5 s after it, with a pause in between -> accepted, like without a pause", async () => {
@@ -134,6 +162,7 @@ describe("pause does not break the +5 s network grace", () => {
       await hostGameState(A, g.id, T, CTL);
       await step(g, "start", T);
       await playerState(p, T); // the phone shows the question at T (its monotonic clock starts here)
+      await viewsIdle(); // otherwise the batched view lands after resume and the pause is never subtracted
       if (pauseMs) {
         await step(g, "pause", T + 5000);
         await step(g, "resume", T + 5000 + pauseMs);
@@ -143,6 +172,7 @@ describe("pause does not break the +5 s network grace", () => {
       const r = await submitAnswer(p, { idx: 0, payload: choice(1), requestId: "r", clientElapsedMs: tap - T }, { nowMs: deadline + 1500 });
       expect(r, `pause ${pauseMs}`).toEqual({ status: "accepted" });
       expect((await answerRow(p))?.accept_note).toBe("grace");
+      if (pauseMs) expect(await pausedMsOf(p)).toBe(pauseMs); // the pause really was recorded against this view
     }
   });
 });
