@@ -23,6 +23,11 @@ ENTRYPOINT ["node", "dist-scripts/load.mjs"]
 FROM node:24-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0 MIGRATIONS_DIR=/app/db/migrations
+# DNS lookups (getaddrinfo) run on libuv's thread pool, 4 threads by default. While the Redis container
+# is gone, ioredis keeps reconnecting and every lookup of "redis" hangs ~4 s (ENOTFOUND): the pool
+# fills up and a NEW PostgreSQL connection cannot even resolve "postgres" -> 10 s connect timeout,
+# 500 on every page. More threads keep the database reachable while Redis is down.
+ENV UV_THREADPOOL_SIZE=32
 RUN addgroup -S app && adduser -S app -G app
 COPY --from=build --chown=app:app /app/.next/standalone ./
 COPY --from=build --chown=app:app /app/.next/static ./.next/static

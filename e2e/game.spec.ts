@@ -85,6 +85,20 @@ test("host runs a game; phones and the big screen follow live; report and CSV", 
   await expect(page).toHaveURL(new RegExp(`/games/${gameId}$`));
   await expect(page.getByRole("heading", { name: /^Звіт:/ })).toBeVisible();
   await expect(page.locator(".stats")).toContainText("2учасників");
+  // distribution per question: Київ (correct) 1, Одеса 1, Львів 0; the number question: "7" once
+  const d0 = page.getByTestId("report-distribution-0");
+  await expect(d0).toContainText("Правильна відповідь: Київ");
+  await expect(d0.locator("li.ok")).toContainText(/Київ ✓\s*1/);
+  await expect(d0.locator("li").filter({ hasText: "Одеса" })).toContainText("1");
+  await expect(page.getByTestId("report-distribution-1").locator("li.ok")).toContainText(/7 ✓\s*1/);
+  // every participant's answer, time and points per question
+  const matrix = page.getByTestId("report-matrix");
+  const annaRow = matrix.locator("tr").filter({ hasText: "Анна" });
+  await expect(annaRow.locator("td.ok")).toHaveCount(2);
+  await expect(annaRow.locator("td").nth(1)).toContainText(/Київ\s*\d+\.\d с · \d{3,4}/);
+  const bohdanRow = matrix.locator("tr").filter({ hasText: "Богдан" });
+  await expect(bohdanRow.locator("td").nth(1)).toContainText(/Одеса\s*\d+\.\d с · 0/);
+  await expect(bohdanRow.locator("td").nth(2)).toHaveText("—");
   const [download] = await Promise.all([page.waitForEvent("download"), page.getByTestId("csv-link").click()]);
   const csv = await (await download.createReadStream()).toArray();
   const text = Buffer.concat(csv as Buffer[]).toString("utf8");
