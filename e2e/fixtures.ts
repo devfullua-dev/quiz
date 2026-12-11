@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type Browser, type Page } from "@playwright/test";
 import { Client } from "pg";
 
-const DB = process.env.DATABASE_URL ?? "postgres://quiz:quiz@localhost:5441/quiz";
+export const DB = process.env.DATABASE_URL ?? "postgres://quiz:quiz@localhost:5441/quiz";
 
 export const HOST_NAME = "Олена Коваленко";
 
