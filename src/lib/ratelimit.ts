@@ -55,7 +55,7 @@ export async function isLimited(keys: string[], limit: number): Promise<string |
   return null;
 }
 
-/** Client IP as seen by the load balancer (first X-Forwarded-For hop). */
+/** Client IP as seen by the load balancer: nginx OVERWRITES X-Forwarded-For with the peer address (nginx.conf). */
 export function clientIp(req: Request): string {
   const xff = req.headers.get("x-forwarded-for");
   const first = xff?.split(",")[0]?.trim();

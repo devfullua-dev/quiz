@@ -11,3 +11,5 @@ test-results
 coverage
 tmp
 *.log
+load-results
+e2e

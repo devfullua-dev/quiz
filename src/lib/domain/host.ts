@@ -2,7 +2,8 @@ import { publishGame } from "../bus";
 import { db, type Q } from "../db";
 import { log } from "../log";
 import type { HostSession } from "../session";
-import { effectivePhase, revealAnswer, type EffectivePhase, type GameStatus, type RevealedAnswer } from "./engine";
+import { effectivePhase, questionDue, revealAnswer, type EffectivePhase, type GameStatus, type RevealedAnswer } from "./engine";
+import { endQuestionIfDue } from "./timers";
 import type { CorrectKey, QuestionKind } from "./questions";
 
 /**
@@ -164,12 +165,23 @@ export async function hostGameState(s: HostSession, gameId: number, nowMs: numbe
   return view;
 }
 
-/** Current row; finishes the game first if the host has been inactive for too long. */
+/**
+ * Current row; finishes the game first if the host has been inactive for too long, and writes the
+ * end of the question if it is due (everyone answered, or deadline + grace + settle passed).
+ */
 async function load(s: HostSession, gameId: number, nowMs: number): Promise<Row | null> {
-  const r = await readGame(s, gameId);
+  let r = await readGame(s, gameId);
   if (r && r.status !== "finished" && nowMs - Number(r.last_action_ms) > AUTO_FINISH_MS) {
     await autoFinish(gameId, nowMs);
-    return (await readGame(s, gameId)) ?? r;
+    r = (await readGame(s, gameId)) ?? r;
+  }
+  if (r && r.status === "question") {
+    const active = (r.players ?? []).filter((p) => !p.kicked);
+    const due = questionDue({ status: r.status, deadlineMs: r.deadline_ms === null ? null : Number(r.deadline_ms), answered: active.filter((p) => p.answered).length, activePlayers: active.length }, nowMs);
+    if (due) {
+      await endQuestionIfDue(gameId, nowMs); // whoever wrote it, our row is stale now
+      r = (await readGame(s, gameId)) ?? r;
+    }
   }
   return r;
 }
@@ -206,18 +218,44 @@ function denied(s: HostSession, gameId: number, step: string, reason: "not_found
   return { ok: false, reason };
 }
 
+/** Phase a successful step leads to (for the step log). */
+const STEP_TARGET: Record<HostStep, EffectivePhase> = { start: "question", next: "question", pause: "paused", resume: "question", close: "reveal", finish: "finished" };
+
 /** SQL fragments; `c` / `t` are the parameter numbers of the controller id and of "now" (ms). */
 const control = (c: number) => `controller_id = $${c}`;
 const touch = (t: number) => `state_version = state_version + 1, last_host_action_at = to_timestamp($${t} / 1000.0), controller_seen_at = to_timestamp($${t} / 1000.0)`;
 const CONTROL = control(4);
 const TOUCH = touch(5);
 
-/** Run one step of the state machine. */
+/**
+ * Run one step of the state machine.
+ *
+ * The version can also move without a host step: the timer or the "everyone answered" check
+ * materialises the end of a question (status 'reveal', state_version + 1). A step racing that
+ * would be refused as stale although nothing the host saw has changed, so it is retried ONCE,
+ * and only if the game is still on the same question and the step is still allowed there.
+ * Every step changes the phase or the question, so a double click or a second console still
+ * cannot apply a step twice: on the retry the step is no longer allowed or the question moved.
+ */
 export async function hostStep(s: HostSession, gameId: number, step: HostStep, nowMs: number, controllerId: string): Promise<StepResult> {
+  const first = await tryStep(s, gameId, step, nowMs, controllerId, null);
+  if (first.ok || first.reason !== "stale" || first.idx === undefined) return first;
+  return tryStep(s, gameId, step, nowMs, controllerId, first.idx);
+}
+
+async function tryStep(
+  s: HostSession,
+  gameId: number,
+  step: HostStep,
+  nowMs: number,
+  controllerId: string,
+  retryOfIdx: number | null,
+): Promise<StepResult & { idx?: number }> {
   const r = await load(s, gameId, nowMs);
   if (!r) return denied(s, gameId, step, "not_found");
   const view = toView(r, nowMs, controllerId);
   if (r.controller_id !== controllerId) return denied(s, gameId, step, "not_controller");
+  if (retryOfIdx !== null && view.currentIdx !== retryOfIdx) return denied(s, gameId, step, "stale", { phase: view.phase });
   if (!ALLOWED[view.phase].includes(step)) return denied(s, gameId, step, "not_allowed", { phase: view.phase });
 
   const base = [gameId, s.hostId, view.version, controllerId, nowMs];
@@ -303,8 +341,23 @@ export async function hostStep(s: HostSession, gameId: number, step: HostStep, n
       rows = await finishSql(db, base, view.currentIdx + 1 >= view.questionCount && view.phase === "reveal" ? "completed" : "host");
       break;
   }
-  if (!rows[0]) return denied(s, gameId, step, "stale");
-  log.info("game.step", { host: s.hostId, sid: s.sid, game: gameId, step: target, idx: target === "finish" ? undefined : view.currentIdx + (step === "start" || step === "next" ? 1 : 0) });
+  if (!rows[0]) {
+    if (retryOfIdx !== null) return denied(s, gameId, step, "stale");
+    log.info("game.step_retry", { host: s.hostId, sid: s.sid, game: gameId, step, idx: view.currentIdx, version: view.version });
+    return { ok: false, reason: "stale", idx: view.currentIdx };
+  }
+  // from -> to, who pressed it (host + session), on which instance (every log line carries `instance`)
+  log.info("game.step", {
+    host: s.hostId,
+    sid: s.sid,
+    controller: controllerId,
+    game: gameId,
+    step: target,
+    from: view.phase,
+    to: STEP_TARGET[target],
+    idx: target === "finish" ? undefined : view.currentIdx + (step === "start" || step === "next" ? 1 : 0),
+    version: Number(rows[0].v),
+  });
   publishGame(gameId, "state");
   return { ok: true, version: Number(rows[0].v) };
 }

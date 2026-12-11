@@ -7,7 +7,7 @@ x-app-env: &app-env
   STORAGE_READ_DELAY_MS: ${STORAGE_READ_DELAY_MS:-150}
   STORAGE_WRITE_DELAY_MS: ${STORAGE_WRITE_DELAY_MS:-250}
   LOG_STORAGE: ${LOG_STORAGE:-true}
-  DB_POOL_SIZE: ${DB_POOL_SIZE:-40}
+  DB_POOL_SIZE: ${DB_POOL_SIZE:-100}
 
 services:
   postgres:
@@ -37,7 +37,7 @@ services:
 
   # One-shot: migrations + idempotent seed. App instances start only after it succeeds.
   migrate:
-    build: .
+    build: { context: ., target: runner }
     image: quiz-app:latest
     command: ["node", "dist-scripts/setup.mjs"]
     environment:
@@ -98,6 +98,28 @@ services:
       SIM_CODE: ${SIM_CODE:-}
       SIM_BOTS: ${SIM_BOTS:-20}
       SIM_ORACLE: ${SIM_ORACLE:-true}
+    depends_on:
+      app1: { condition: service_healthy }
+      app2: { condition: service_healthy }
+    restart: "no"
+
+  # Load test from inside the compose network (no host port-forwarding limits):
+  #   docker compose --profile load run --rm load [--players 1500 --stop-at 5 ...]
+  # The docker socket lets it stop app1 during the 5th question and start it again.
+  load:
+    build: { context: ., target: loadgen }
+    image: quiz-loadgen:latest
+    profiles: ["load"]
+    environment:
+      DATABASE_URL: postgres://quiz:quiz@postgres:5432/quiz
+      BASE_URL: http://lb
+      LOAD_STOP_CMD: docker stop -t 5 quiz-app1-1
+      LOAD_START_CMD: docker start quiz-app1-1
+      LOG_SILENT: "true"
+      LOAD_REPORT: /out/load-report.json
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./load-results:/out
     depends_on:
       app1: { condition: service_healthy }
       app2: { condition: service_healthy }

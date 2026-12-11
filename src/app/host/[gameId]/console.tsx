@@ -127,6 +127,15 @@ export function HostConsole({ initial }: { initial: HostGameView }) {
         </div>
       </header>
 
+      {view.phase !== "finished" && !live.connected ? (
+        <p className="status status-offline" role="status" data-testid="live-status">З&apos;єднання з сервером відновлюється… Пульт оновлюється щосекунди.</p>
+      ) : view.phase !== "finished" && live.bus === "local" ? (
+        <p className="status status-offline" role="status" data-testid="live-status">
+          Redis недоступний: живі оновлення замінено опитуванням щосекунди. Гра, таймери й відповіді працюють; учасники бачать
+          попередження. Після повернення Redis усе відновиться саме.
+        </p>
+      ) : null}
+
       {view.controller === "other" && view.phase !== "finished" ? (
         <div className="conflict" role="status">
           <p>Пультом зараз керує інший пристрій або вкладка. Тут — лише перегляд.</p>

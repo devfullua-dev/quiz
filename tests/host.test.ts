@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GET as csvRoute } from "../src/app/api/games/[id]/csv/route";
+import { GET as periodCsvRoute } from "../src/app/api/games/csv/route";
 import { POST as controlRoute } from "../src/app/api/host/games/[id]/control/route";
 import { POST as stepRoute } from "../src/app/api/host/games/[id]/step/route";
 import { GET as screenRoute } from "../src/app/api/screen/[code]/route";
@@ -22,6 +23,7 @@ import { joinGame, playerState, submitAnswer } from "../src/lib/domain/play";
 import type { QuestionDef } from "../src/lib/domain/questions";
 import { answersCsv, csvField, gameReport } from "../src/lib/domain/report";
 import { screenState } from "../src/lib/domain/screen";
+import { closeIfAllAnswered } from "../src/lib/domain/timers";
 import { closeRedis } from "../src/lib/redis";
 import type { HostSession } from "../src/lib/session";
 import { cookieFor, req } from "./helpers/route-api";
@@ -144,6 +146,32 @@ describe("host state machine: only allowed steps", () => {
     expect((await hostGameState(A, g.id, T))?.currentIdx).toBe(0);
   });
 
+  it("a step racing the 'everyone answered' materialisation is not lost; a double 'next' still moves one question", async () => {
+    const g = await makeGame();
+    const p = await join(g.code, "Гравець");
+    const T = Date.now();
+    await hostGameState(A, g.id, T, C1);
+    await step(g, "start", T);
+    await playerState(p.token, T);
+    await submitAnswer(p.token, { idx: 0, payload: { kind: "choice", indexes: [1] }, requestId: "r" }, { nowMs: T + 1000 });
+    await closeIfAllAnswered(g.id, 0, T + 1000); // whichever of this and the answer's background check wins
+    // Deterministic race: a non-host bump of state_version (what the timer / all-answered check does)
+    // commits AFTER the host step has read the version and BEFORE its conditional UPDATE runs.
+    await c.query("BEGIN");
+    await c.query("UPDATE games SET state_version = state_version + 1 WHERE id = $1", [g.id]); // holds the row lock
+    const pending = step(g, "next", T + 1500);
+    await new Promise((r) => setTimeout(r, 300)); // the step has loaded and now waits on the row lock
+    await c.query("COMMIT");
+    expect((await pending).ok).toBe(true);
+    expect(await hostGameState(A, g.id, T + 1600)).toMatchObject({ phase: "question", currentIdx: 1 });
+
+    // reveal of question 2, then two "next" at once: exactly one applies, question 3 is not skipped
+    await step(g, "close", T + 2000);
+    const both = await Promise.all([step(g, "next", T + 3000), step(g, "next", T + 3000)]);
+    expect(both.filter((r) => r.ok)).toHaveLength(1);
+    expect((await hostGameState(A, g.id, T + 3100))?.currentIdx).toBe(2);
+  });
+
   it("over HTTP: unknown step 400, wrong phase 409, no console id 400, other host 404", async () => {
     const g = await makeGame();
     const ctx = () => ({ params: Promise.resolve({ id: String(g.id) }) });
@@ -237,6 +265,26 @@ describe("pause keeps the remaining time and does not cost participants points",
 // =================================================================== close / finish / auto-finish
 
 describe("ending questions and games", () => {
+  it("an answer racing the host's 'close' is never stored after the results are out", async () => {
+    const g = await makeGame();
+    const a = await join(g.code, "Аня");
+    await join(g.code, "Богдан");
+    const T = Date.now();
+    await hostGameState(A, g.id, T, C1);
+    await step(g, "start", T);
+    await playerState(a.token, T);
+    // The host's close commits AFTER the answer has read the question as open and BEFORE it inserts.
+    await c.query("BEGIN");
+    await c.query("UPDATE games SET status = 'reveal', state_version = state_version + 1 WHERE id = $1", [g.id]);
+    const pending = submitAnswer(a.token, { idx: 0, payload: { kind: "choice", indexes: [1] }, requestId: "late" }, { nowMs: T + 1000 });
+    await new Promise((r) => setTimeout(r, 300)); // the answer has passed its checks and waits on the game row
+    await c.query("COMMIT");
+    expect(await pending).toEqual({ status: "rejected", reason: "too_late" });
+    const n = (await c.query<{ n: string }>("SELECT count(*)::text AS n FROM answers WHERE player_id = $1", [a.playerId])).rows[0]?.n;
+    expect(n).toBe("0");
+    expect((await c.query<{ score: number }>("SELECT score FROM players WHERE id = $1", [a.playerId])).rows[0]?.score).toBe(0);
+  });
+
   it("closing a question early shows results at once and refuses later answers", async () => {
     const g = await makeGame();
     const a = await join(g.code, "Рання");
@@ -393,6 +441,31 @@ describe("report and streaming CSV", () => {
     expect(lines[1]).toContain("Київ");
     expect(lines[3]).toContain("4; 2"); // multi answer as option texts
     expect(lines[1]).toContain(",118000"); // phone clock 2 min ahead (sent at +2 s): diagnostics only
+  });
+
+  it("CSV for a period: every answer of all MY games in it (historical too), nobody else's", async () => {
+    const g = await playedGame();
+    const today = new Date().toISOString().slice(0, 10);
+    const get = (q: string, who: HostSession | null = A) => periodCsvRoute(req(`/api/games/csv${q}`, who ? { cookie: cookieFor(who) } : {}));
+    expect((await get(`?from=${today}&to=${today}`, null)).status).toBe(401);
+    expect((await get("?from=2026-13-01&to=2026-12-01")).status).toBe(400);
+    expect((await get(`?from=${today}&to=2000-01-01`)).status).toBe(400);
+
+    const res = await get(`?from=2000-01-01&to=${today}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toContain(`answers-2000-01-01-${today}.csv`);
+    const lines = new TextDecoder("utf-8").decode(new Uint8Array(await res.arrayBuffer())).trim().split("\r\n");
+    expect(lines[0]?.startsWith("Гра,Код,Вікторина,")).toBe(true);
+    const gameIds = new Set(lines.slice(1).map((l) => Number(l.split(",")[0])));
+    expect(lines.slice(1).filter((l) => l.startsWith(`${g.id},`))).toHaveLength(3);
+    const owners = await c.query<{ host_id: number }>("SELECT DISTINCT host_id FROM games WHERE id = ANY($1::int[])", [[...gameIds]]);
+    expect(owners.rows.map((r) => r.host_id)).toEqual([A.hostId]); // only my games, seeded history included
+
+    // B sees none of A's answers; an empty period gives just the header
+    const theirs = new TextDecoder().decode(new Uint8Array(await (await get(`?from=2000-01-01&to=${today}`, B)).arrayBuffer()));
+    expect(theirs).not.toContain(`\r\n${g.id},`);
+    const empty = new TextDecoder().decode(new Uint8Array(await (await get("?from=2000-01-01&to=2000-01-02")).arrayBuffer()));
+    expect(empty.trim().split("\r\n")).toHaveLength(1);
   });
 
   it("CSV is produced batch by batch from a cursor on the separate export pool; stopping releases it", async () => {

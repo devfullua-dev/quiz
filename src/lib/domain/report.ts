@@ -155,30 +155,30 @@ function answerText(kind: QuestionKind, options: string[], p: AnswerPayload | Co
 
 const KIND_UA: Record<QuestionKind, string> = { single: "один варіант", multi: "кілька варіантів", number: "число", order: "порядок" };
 
-/**
- * Every answer of the game as CSV, produced batch by batch from a server-side cursor on the
- * export pool (constant memory; a slow download never blocks the game's connections).
- * Ownership must be checked by the caller.
- */
-export async function* answersCsv(gameId: number, batch = 500): AsyncGenerator<string, void, void> {
-  yield "\uFEFF" + csvLine(CSV_HEADER); // BOM: Excel opens UTF-8 correctly
-  const rows = streamRows<CsvRow>(
-    "report.csv",
-    `SELECT p.name, p.kicked_at IS NOT NULL AS kicked, a.idx, gq.text, gq.kind, gq.options, gq.correct AS correct_key, a.payload,
+/** Extra leading columns of the host-wide export (answers of many games in one file). */
+export const PERIOD_CSV_HEADER = ["Гра", "Код", "Вікторина", "Початок гри (UTC)", ...CSV_HEADER];
+
+const CSV_SELECT = `SELECT p.name, p.kicked_at IS NOT NULL AS kicked, a.idx, gq.text, gq.kind, gq.options, gq.correct AS correct_key, a.payload,
             a.is_correct, a.points, a.streak, a.elapsed_ms, a.received_at, a.accept_note,
-            (a.client_ts - (extract(epoch FROM a.received_at) * 1000)::bigint)::text AS skew_ms
+            (a.client_ts - (extract(epoch FROM a.received_at) * 1000)::bigint)::text AS skew_ms,
+            g.id AS game_id, g.code, g.title AS game_title, coalesce(g.started_at, g.created_at) AS game_started_at
      FROM answers a
      JOIN players p ON p.id = a.player_id
      JOIN game_questions gq ON gq.game_id = a.game_id AND gq.idx = a.idx
-     WHERE a.game_id = $1
-     ORDER BY a.idx, a.received_at, a.id`,
-    [gameId],
-    batch,
-  );
-  for await (const chunk of rows) {
+     JOIN games g ON g.id = a.game_id`;
+
+/**
+ * CSV produced batch by batch from a server-side cursor on the export pool: constant memory
+ * whatever the size, and a slow download never takes a connection the running games need.
+ */
+async function* csvFrom(name: string, where: string, params: unknown[], withGame: boolean, batch: number): AsyncGenerator<string, void, void> {
+  yield "\uFEFF" + csvLine(withGame ? PERIOD_CSV_HEADER : CSV_HEADER); // BOM: Excel opens UTF-8 correctly
+  for await (const chunk of streamRows<CsvRow & PeriodCols>(name, `${CSV_SELECT} WHERE ${where}`, params, batch)) {
     let out = "";
     for (const r of chunk) {
+      const game = withGame ? [r.game_id, r.code, r.game_title, r.game_started_at.toISOString()] : [];
       out += csvLine([
+        ...game,
         r.name,
         r.kicked ? "видалений" : "",
         r.idx + 1,
@@ -197,4 +197,31 @@ export async function* answersCsv(gameId: number, batch = 500): AsyncGenerator<s
     }
     yield out;
   }
+}
+
+interface PeriodCols {
+  game_id: number;
+  code: string;
+  game_title: string;
+  game_started_at: Date;
+}
+
+/** Every answer of one game. Ownership must be checked by the caller. */
+export function answersCsv(gameId: number, batch = 500): AsyncGenerator<string, void, void> {
+  return csvFrom("report.csv", "a.game_id = $1 ORDER BY a.idx, a.received_at, a.id", [gameId], false, batch);
+}
+
+/**
+ * Every answer received in [fromMs, toMs) in ALL games of this host, historical ones included.
+ * The host filter is part of the query itself: another host's answers can never be in the file.
+ */
+export function hostAnswersCsv(hostId: number, fromMs: number, toMs: number, batch = 500): AsyncGenerator<string, void, void> {
+  return csvFrom(
+    "report.csv_period",
+    `g.host_id = $1 AND a.received_at >= to_timestamp($2 / 1000.0) AND a.received_at < to_timestamp($3 / 1000.0)
+     ORDER BY a.received_at, a.id`,
+    [hostId, fromMs, toMs],
+    true,
+    batch,
+  );
 }

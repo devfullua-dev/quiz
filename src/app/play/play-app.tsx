@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { AnswerResult, PlayerView, PublicQuestion } from "@/sim/contract";
+import type { AnswerResult, PlayerView, PublicQuestion, PushedQuestion } from "@/sim/contract";
 import type { AnswerPayload } from "@/lib/domain/questions";
 import { AnswerText, KIND_LABEL } from "../answer-view";
 import { coalesce, useLive } from "../live";
@@ -66,14 +66,21 @@ export function PlayApp({ initialCode }: { initialCode: string }) {
     setReady(true);
   }, [initialCode]);
 
+  // The newest view applied; a read that left before a pushed question must not undo it.
+  const current = useRef<PlayerView | null>(null);
+  const show = useCallback((v: PlayerView | null) => {
+    current.current = v;
+    setView(v);
+  }, []);
+
   const leave = useCallback((msg: string | null, keepCode: string) => {
     localStorage.removeItem(SESSION_KEY);
     localStorage.removeItem(PENDING_KEY);
     setSession(null);
-    setView(null);
+    show(null);
     setNotice(msg);
     setLastCode(keepCode);
-  }, []);
+  }, [show]);
 
   const shownAt = useRef<{ idx: number; at: number } | null>(null);
   const [deadline, setDeadline] = useState<number | null>(null);
@@ -92,6 +99,7 @@ export function PlayApp({ initialCode }: { initialCode: string }) {
       }
       if (!res.ok) return;
       const v = (await res.json()) as PlayerView;
+      if (current.current && v.version < current.current.version) return; // older than what is shown
       if (v.phase === "kicked") {
         leave("Ведучий видалив вас із цієї гри.", "");
         return;
@@ -101,14 +109,28 @@ export function PlayApp({ initialCode }: { initialCode: string }) {
         shownAt.current = { idx: v.question.idx, at: performance.now() };
       }
       setDeadline(v.remainingMs === null ? null : performance.now() + v.remainingMs);
-      setView(v);
+      show(v);
     } catch {
       setOffline(true);
     }
-  }, [session, leave]);
+  }, [session, leave, show]);
+
+  // A new question pushed in the live stream: shown at once, without a request.
+  const onEvent = useCallback(
+    (event: string, data: unknown) => {
+      const prev = current.current;
+      if (event !== "question" || !prev) return;
+      const p = data as PushedQuestion;
+      if (p.version <= prev.version || prev.phase === "kicked") return;
+      shownAt.current = { idx: p.question.idx, at: performance.now() };
+      setDeadline(performance.now() + p.remainingMs);
+      show({ ...prev, version: p.version, questionCount: p.questionCount, joinOpen: p.joinOpen, phase: "question", question: p.question, remainingMs: p.remainingMs, answered: false, result: null });
+    },
+    [show],
+  );
 
   // Live signals (SSE) make the phone switch at once; polling is the safety net.
-  const live = useLive(session ? "/api/play/events" : null, session ? { authorization: `Bearer ${session.token}` } : null, load);
+  const live = useLive(session ? "/api/play/events" : null, session ? { authorization: `Bearer ${session.token}` } : null, load, onEvent);
 
   useEffect(() => {
     if (!session) return;
@@ -146,6 +168,7 @@ export function PlayApp({ initialCode }: { initialCode: string }) {
       session={session}
       view={view}
       offline={offline}
+      degraded={live.bus === "local"}
       shownAt={shownAt}
       deadline={deadline}
       reload={load}
@@ -208,13 +231,15 @@ interface GameProps {
   session: Session;
   view: PlayerView | null;
   offline: boolean;
+  /** The server reports Redis unavailable: live signals fall back to polling every second. */
+  degraded: boolean;
   shownAt: React.RefObject<{ idx: number; at: number } | null>;
   deadline: number | null;
   reload: () => Promise<void>;
   onLeave: () => void;
 }
 
-function Game({ session, view, offline, shownAt, deadline, reload, onLeave }: GameProps) {
+function Game({ session, view, offline, degraded, shownAt, deadline, reload, onLeave }: GameProps) {
   const [now, setNow] = useState(0);
   const [sending, setSending] = useState<Pending | null>(null);
   const [answerNote, setAnswerNote] = useState<string | null>(null);
@@ -280,6 +305,11 @@ function Game({ session, view, offline, shownAt, deadline, reload, onLeave }: Ga
         <span className="score" data-testid="score">{view.score} балів</span>
       </header>
       {offline ? <p className="status status-offline" role="status">Немає з&apos;єднання — відновлюємо…</p> : null}
+      {!offline && degraded && view.phase !== "finished" ? (
+        <p className="status status-offline" role="status" data-testid="live-degraded">
+          Сервер у резервному режимі: нові питання можуть з&apos;являтися із затримкою до секунди. Гра триває, відповіді зберігаються.
+        </p>
+      ) : null}
 
       {view.phase === "lobby" ? (
         <div className="card center">

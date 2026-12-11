@@ -6,6 +6,16 @@ export function json<T>(body: T, status = 200): NextResponse {
 }
 
 /**
+ * A live view whose `remainingMs` was computed at `nowMs` (request arrival, the instant every
+ * decision uses), re-based to the moment the response leaves: the storage latency and any queue
+ * in between must not make one client's countdown lag another's (screen vs phones <= 300 ms).
+ */
+export function liveJson<T extends { remainingMs: number | null }>(view: T, nowMs: number): NextResponse {
+  if (view.remainingMs === null) return json(view);
+  return json({ ...view, remainingMs: Math.max(0, view.remainingMs - (Date.now() - nowMs)) });
+}
+
+/**
  * 303 redirect with a RELATIVE Location. Behind the load balancer `req.url` holds the internal
  * address of the instance (http://0.0.0.0:3000), so absolute URLs built from it would leak it.
  */

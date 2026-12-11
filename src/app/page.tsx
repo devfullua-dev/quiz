@@ -8,11 +8,18 @@ import { Nav } from "./nav";
 export const dynamic = "force-dynamic";
 
 const dateFmt = new Intl.DateTimeFormat("uk-UA", { dateStyle: "medium", timeStyle: "short", timeZone: "Europe/Kyiv" });
+const isoDay = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
+/** Default CSV period: the last 12 months (server render, per request). */
+function lastYear(): { from: string; to: string } {
+  const now = Date.now();
+  return { from: isoDay(now - 365 * 86_400_000), to: isoDay(now) };
+}
 
 export default async function HomePage({ searchParams }: { searchParams: Promise<{ cannotStart?: string }> }) {
   const host = await requireHost();
   const [quizzes, games] = await Promise.all([listMyQuizzes(host.hostId), listMyGames(host.hostId)]);
   const cannotStart = Number((await searchParams).cannotStart ?? 0);
+  const period = lastYear();
   return (
     <>
       <Nav host={host} />
@@ -60,6 +67,16 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
         )}
 
         <h2 className="section-title">Мої ігри</h2>
+        {/* All answers of all my games in a period, historical ones included (streamed CSV). */}
+        <form method="get" action="/api/games/csv" className="row" data-testid="csv-period">
+          <label>
+            З <input type="date" name="from" required defaultValue={period.from} />
+          </label>
+          <label>
+            по <input type="date" name="to" required defaultValue={period.to} />
+          </label>
+          <button type="submit" className="btn">Усі відповіді за період (CSV)</button>
+        </form>
         {games.length === 0 ? <p className="muted">Ігор ще не було.</p> : null}
         <table className="table" data-testid="my-games">
           <tbody>

@@ -10,6 +10,12 @@ import type { AnswerPayload, CorrectKey, QuestionKind } from "./questions";
 
 /** Network allowance: an answer tapped in time may arrive up to this much after the deadline. */
 export const ANSWER_GRACE_MS = 5_000;
+/**
+ * After deadline + grace no answer is accepted any more, but answers that ARRIVED in time may still
+ * be in processing (storage latency, a queue). The end of the question is written only this much
+ * later, and results are shown only once it is written, so the table never changes after it was shown.
+ */
+export const ANSWER_SETTLE_MS = 2_000;
 /** Tolerance when comparing the phone's monotonic elapsed time with the server's view. */
 export const ELAPSED_TOLERANCE_MS = 250;
 
@@ -25,17 +31,26 @@ export interface PhaseInput {
 }
 
 /**
- * The phase is derived from stored facts + the clock, so no timer has to fire for a question to
- * end (survives instance crashes; Task 5 adds a worker for side effects). A question ends early
- * once every active participant has answered.
+ * The visible phase. Results ("reveal") are shown ONLY once the end of the question is written
+ * (status 'reveal', see `questionDue` and timers.ts): every answer that will ever count is stored by
+ * then, so the table shown after a question is final. Until then a question past its deadline is
+ * "closing" (time is up on every screen, no key, no scores).
  */
 export function effectivePhase(g: PhaseInput, nowMs: number): EffectivePhase {
   if (g.status !== "question") return g.status;
-  if (g.activePlayers > 0 && g.answered >= g.activePlayers) return "reveal";
-  if (g.deadlineMs === null) return "question";
-  if (nowMs <= g.deadlineMs) return "question";
-  if (nowMs <= g.deadlineMs + ANSWER_GRACE_MS) return "closing";
-  return "reveal";
+  if (g.deadlineMs === null || nowMs <= g.deadlineMs) return "question";
+  return "closing";
+}
+
+/**
+ * Should the end of the running question be written now? Every active participant has answered
+ * (no further answer is possible), or deadline + grace + settle has passed. Whoever sees it first
+ * (a read of the game, the worker, the last answer) writes it with a conditional UPDATE: once.
+ */
+export function questionDue(g: PhaseInput, nowMs: number): boolean {
+  if (g.status !== "question") return false;
+  if (g.activePlayers > 0 && g.answered >= g.activePlayers) return true;
+  return g.deadlineMs !== null && nowMs > g.deadlineMs + ANSWER_GRACE_MS + ANSWER_SETTLE_MS;
 }
 
 export type TimeVerdict =

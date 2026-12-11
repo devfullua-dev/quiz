@@ -21,6 +21,9 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:setup": "tsx scripts/setup.ts",
     "simulator": "tsx scripts/simulator.ts",
+    "load": "tsx scripts/load.ts",
+    "load:docker": "docker compose --profile load run --rm --build load",
+    "e2e": "playwright test",
     "build:scripts": "node scripts/build-scripts.mjs"
   },
   "dependencies": {
@@ -31,6 +34,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/node": "^24.19.4",
     "@types/pg": "8.23.1",
     "@types/react": "19.3.3",
@@ -40,6 +44,7 @@
     "eslint-config-next": "16.5.1",
     "tsx": "4.23.15",
     "typescript": "6.0.3",
+    "undici": "^8.14.1",
     "vitest": "5.1.2"
   }
 }

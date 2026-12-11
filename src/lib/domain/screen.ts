@@ -1,8 +1,9 @@
 import type { PublicQuestion } from "../../sim/contract";
 import { db } from "../db";
-import { effectivePhase, revealAnswer, type EffectivePhase, type GameStatus, type RevealedAnswer } from "./engine";
+import { effectivePhase, questionDue, revealAnswer, type EffectivePhase, type GameStatus, type RevealedAnswer } from "./engine";
 import { AUTO_FINISH_MS, autoFinish } from "./host";
 import type { CorrectKey, QuestionKind } from "./questions";
+import { endQuestionIfDue } from "./timers";
 
 /**
  * Big screen (/screen/[code]): public by game code, so it shows only what the whole room may see.
@@ -80,7 +81,12 @@ export async function screenState(code: string, nowMs: number): Promise<ScreenVi
   if (first.status !== "finished" && nowMs - Number(first.last_action_ms) > AUTO_FINISH_MS && (await autoFinish(first.id, nowMs))) {
     rows = await db.read<Row>("screen.game", GAME_SQL, [code]);
   }
-  const r = rows[0] ?? first;
+  let r = rows[0] ?? first;
+  const facts = (x: Row) => ({ status: x.status, deadlineMs: x.deadline_ms === null ? null : Number(x.deadline_ms), answered: x.answered, activePlayers: x.active_players });
+  if (questionDue(facts(r), nowMs)) {
+    await endQuestionIfDue(r.id, nowMs); // whoever wrote it, our row is stale now
+    r = (await db.read<Row>("screen.game", GAME_SQL, [code]))[0] ?? r;
+  }
   const deadlineMs = r.deadline_ms === null ? null : Number(r.deadline_ms);
   const phase = effectivePhase({ status: r.status, deadlineMs, answered: r.answered, activePlayers: r.active_players }, nowMs);
   const ended = phase === "reveal" || phase === "finished";

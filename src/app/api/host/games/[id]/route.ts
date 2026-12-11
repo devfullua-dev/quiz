@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { gameAccess } from "@/lib/domain/access";
 import { hostGameState } from "@/lib/domain/host";
-import { error, intId, json, requireHostApi } from "@/lib/http";
+import { error, intId, liveJson, requireHostApi } from "@/lib/http";
 import { controllerIdOf } from "@/lib/host-route";
 
 export const dynamic = "force-dynamic";
@@ -17,6 +17,6 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
   const id = intId((await ctx.params).id);
   if (!id) return error(404, "Гру не знайдено");
   const view = await hostGameState(s, id, nowMs, controllerIdOf(req));
-  if (view) return json(view);
+  if (view) return liveJson(view, nowMs);
   return (await gameAccess(s, id)) === "forbidden" ? error(403, "Це гра іншого ведучого") : error(404, "Гру не знайдено");
 }

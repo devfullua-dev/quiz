@@ -19,6 +19,8 @@ data/
 uploads/
 
 # tests
+load-report*.json
+load-results/
 coverage/
 playwright-report/
 test-results/

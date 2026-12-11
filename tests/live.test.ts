@@ -10,8 +10,10 @@ import { createGameFromQuiz } from "../src/lib/domain/games";
 import { AUTO_FINISH_MS, finishInactiveGames, hostGameState, hostStep } from "../src/lib/domain/host";
 import { joinGame, playerState, submitAnswer } from "../src/lib/domain/play";
 import { closeDueQuestions } from "../src/lib/domain/timers";
+import { viewsIdle } from "../src/lib/domain/views";
 import { closeRedis } from "../src/lib/redis";
 import type { HostSession } from "../src/lib/session";
+import type { PushedQuestion } from "../src/sim/contract";
 import { startWorker } from "../src/lib/worker";
 import { cookieFor, req } from "./helpers/route-api";
 import { TcpProxy, until } from "./helpers/tcp-proxy";
@@ -192,7 +194,8 @@ describe("question timers in PostgreSQL: exactly once across instances", () => {
       await submitAnswer(p1.token, { idx: 0, payload: { kind: "choice", indexes: [0] }, requestId: "1" }, { nowMs: T + 100 });
       expect((await statusOf(g.id))?.status).toBe("question");
       await submitAnswer(p2.token, { idx: 0, payload: { kind: "choice", indexes: [1] }, requestId: "2" }, { nowMs: T + 200 });
-      expect((await statusOf(g.id))?.status).toBe("reveal"); // materialised right after the commit
+      // materialised right after the commit (background check, no timer tick involved: the worker is off in tests)
+      await until(async () => (await statusOf(g.id))?.status === "reveal", 3000);
       expect(events.map((e) => e.kind)).toEqual(["state", "activity", "activity", "state"]); // start, 2 answers, end
     } finally {
       unsub();
@@ -204,8 +207,9 @@ describe("question timers in PostgreSQL: exactly once across instances", () => {
     const t0 = Date.now() - 30_000;
     await startAt(g2, t0);
     const v0 = Number((await statusOf(g2.id))?.v);
+    // (the step's own read may write the due end first: then neither "wins", but still one transition)
     const [step, timer] = await Promise.all([hostStep(A, g2.id, "close", Date.now(), CTL), closeDueQuestions(Date.now())]);
-    expect(Number(step.ok) + Number(timer.includes(g2.id))).toBe(1);
+    expect(Number(step.ok) + Number(timer.includes(g2.id))).toBeLessThanOrEqual(1);
     expect(await statusOf(g2.id)).toEqual({ status: "reveal", v: String(v0 + 1) });
   });
 
@@ -259,7 +263,7 @@ async function readEvents(res: Response, pred: (events: { event: string; data: s
 }
 
 describe("server-sent events", () => {
-  it("phone stream: hello, then a change on every state step; closing it releases the listener", async () => {
+  it("phone stream: hello; a new question comes in the stream itself (recorded as shown); other steps are a change", async () => {
     const g = await makeGame();
     const p = await join(g.code, "Слухач");
     const abort = new AbortController();
@@ -273,11 +277,28 @@ describe("server-sent events", () => {
     expect(bus().listenerCount(g.id)).toBe(1);
 
     await join(g.code, "Інший"); // activity: phones do not subscribe to it
-    await startAt(g, Date.now()); // state
+    const before = Date.now();
+    await startAt(g, before); // state: the question itself is pushed, no re-read needed
     const got = await readEvents(res, (e) => e.length >= 1);
-    expect(got).toEqual([{ event: "change", data: '{"k":"state"}' }]);
-    // nothing secret on the wire: no token, no answers
+    expect(got[0]?.event).toBe("question");
+    const pushed = JSON.parse(got[0]?.data ?? "{}") as PushedQuestion;
+    expect(pushed.question).toEqual({ idx: 0, kind: "single", text: "Питання 0", options: ["так", "ні"], timeLimitSec: 20, imageUrl: null });
+    expect(pushed.version).toBe(Number((await statusOf(g.id))?.v));
+    expect(pushed.remainingMs).toBeGreaterThan(15_000);
+    expect(pushed.remainingMs).toBeLessThanOrEqual(20_000);
+    // nothing secret on the wire: no token, no answer key
     expect(JSON.stringify(got)).not.toContain(p.token);
+    expect(got[0]?.data).not.toContain("correct");
+    // the push is the delivery: the server recorded "shown at" for this phone (its answering time starts there)
+    await viewsIdle();
+    const shown = await c.query<{ ms: string }>("SELECT (extract(epoch FROM shown_at) * 1000)::bigint::text AS ms FROM question_views WHERE player_id = $1 AND idx = 0", [p.playerId]);
+    expect(Number(shown.rows[0]?.ms)).toBeGreaterThanOrEqual(before);
+    expect(Number(shown.rows[0]?.ms)).toBeLessThanOrEqual(Date.now());
+    // seen already (it may have answered): pause and resume come as a plain change, the phone re-reads
+    expect((await hostStep(A, g.id, "pause", Date.now(), CTL)).ok).toBe(true);
+    expect(await readEvents(res, (e) => e.length >= 1)).toEqual([{ event: "change", data: '{"k":"state"}' }]);
+    expect((await hostStep(A, g.id, "resume", Date.now(), CTL)).ok).toBe(true);
+    expect(await readEvents(res, (e) => e.length >= 1)).toEqual([{ event: "change", data: '{"k":"state"}' }]);
 
     abort.abort();
     await until(() => bus().listenerCount(g.id) === 0, 2000);

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { playerState } from "@/lib/domain/play";
-import { bearer, error, json } from "@/lib/http";
+import { bearer, error, liveJson } from "@/lib/http";
 
 export const dynamic = "force-dynamic";
 
@@ -10,5 +10,5 @@ export async function GET(req: Request): Promise<NextResponse> {
   const token = bearer(req);
   if (!token) return error(401, "Потрібен токен учасника");
   const view = await playerState(token, nowMs);
-  return view ? json(view) : error(401, "Учасника не знайдено — увійдіть знову");
+  return view ? liveJson(view, nowMs) : error(401, "Учасника не знайдено — увійдіть знову");
 }

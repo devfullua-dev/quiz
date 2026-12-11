@@ -53,6 +53,20 @@ export interface QuestionResult {
   correctAnswer: RevealedAnswer;
 }
 
+/**
+ * `question` event of the phone's live stream (/api/play/events): a question delivered with the
+ * signal itself, sent only to a phone that has not seen it yet (so: not answered, result none, own
+ * score unchanged). Apply it only if `version` is newer than the view the phone has.
+ */
+export interface PushedQuestion {
+  version: number;
+  questionCount: number;
+  joinOpen: boolean;
+  question: PublicQuestion;
+  /** Time left at the moment the server wrote the event. */
+  remainingMs: number;
+}
+
 export interface PlayerView {
   /** Monotonic state version of the game; changes on every transition. */
   version: number;

@@ -8,11 +8,13 @@ import { POST as gamesRoute } from "../src/app/api/games/route";
 import { GET as hostStateRoute } from "../src/app/api/host/games/[id]/route";
 import { POST as stepRoute } from "../src/app/api/host/games/[id]/step/route";
 import { closePool } from "../src/lib/db";
-import { ANSWER_GRACE_MS, cleanName, effectivePhase, judgeTime, nameKey, parsePayload } from "../src/lib/domain/engine";
+import { ANSWER_GRACE_MS, ANSWER_SETTLE_MS, cleanName, effectivePhase, judgeTime, nameKey, parsePayload, questionDue } from "../src/lib/domain/engine";
 import { createGameFromQuiz, displayOrder } from "../src/lib/domain/games";
 import { hostGameState, kickPlayer, nextStep, setJoinOpen, startGame } from "../src/lib/domain/host";
 import { joinGame, JOIN_FAIL_LIMIT, playerState, submitAnswer } from "../src/lib/domain/play";
 import { evaluate, type QuestionDef } from "../src/lib/domain/questions";
+import { placeIn } from "../src/lib/domain/standings";
+import { allAnsweredChecksIdle } from "../src/lib/domain/timers";
 import { closeRedis } from "../src/lib/redis";
 import type { HostSession } from "../src/lib/session";
 import type { PlayerView } from "../src/sim/contract";
@@ -122,13 +124,22 @@ describe("time trust boundary (pure)", () => {
   it("rejects after the answers were revealed", () => {
     expect(judgeTime({ receivedMs: shownMs + 1, shownMs, deadlineMs, clientElapsedMs: 1, revealed: true }).accept).toBe(false);
   });
-  it("derives the phase from the clock and the answered counter", () => {
+  it("results only once the end is written; the end is due when all answered or after grace + settle", () => {
     const g = { status: "question" as const, deadlineMs, answered: 1, activePlayers: 2 };
     expect(effectivePhase(g, deadlineMs)).toBe("question");
     expect(effectivePhase(g, deadlineMs + 1)).toBe("closing");
-    expect(effectivePhase(g, deadlineMs + ANSWER_GRACE_MS + 1)).toBe("reveal");
-    expect(effectivePhase({ ...g, answered: 2 }, shownMs)).toBe("reveal");
+    // never "reveal" from the clock or the counter alone: only status 'reveal' (written once) shows results
+    expect(effectivePhase(g, deadlineMs + 99_999)).toBe("closing");
+    expect(effectivePhase({ ...g, answered: 2 }, shownMs)).toBe("question");
+    expect(effectivePhase({ ...g, status: "reveal" }, shownMs)).toBe("reveal");
     expect(effectivePhase({ ...g, status: "lobby" }, deadlineMs + 99_999)).toBe("lobby");
+
+    expect(questionDue(g, deadlineMs + ANSWER_GRACE_MS)).toBe(false);
+    expect(questionDue(g, deadlineMs + ANSWER_GRACE_MS + ANSWER_SETTLE_MS)).toBe(false);
+    expect(questionDue(g, deadlineMs + ANSWER_GRACE_MS + ANSWER_SETTLE_MS + 1)).toBe(true);
+    expect(questionDue({ ...g, answered: 2 }, shownMs)).toBe(true);
+    expect(questionDue({ ...g, answered: 0, activePlayers: 0 }, shownMs)).toBe(false);
+    expect(questionDue({ ...g, status: "reveal" }, deadlineMs + 99_999)).toBe(false);
   });
 });
 
@@ -247,6 +258,42 @@ describe("joining by code and name", () => {
 // =================================================================== answering and scoring
 
 describe("answers and points", () => {
+  it("results appear only once the end is written; an answer that arrived in time but landed late is in the table", async () => {
+    const g = await makeGame();
+    const a = await join(g.code, "Рання");
+    const b = await join(g.code, "Пізня");
+    const T = Date.now();
+    await startGame(A, g.id, T);
+    await state(a.token, T);
+    await state(b.token, T);
+    const k = await keyOf(g.id, 0);
+    const deadline = T + 20_000;
+    await submitAnswer(a.token, { idx: 0, payload: correctPayload(k), requestId: "a" }, { nowMs: T + 1000 });
+    // past deadline + grace, but the end is not written yet: time is up, no key, no table
+    const closing = await state(a.token, deadline + ANSWER_GRACE_MS + 500);
+    expect(closing).toMatchObject({ phase: "question", remainingMs: 0, result: null });
+    // Пізня tapped at 19 s; her answer arrived 4 s after the deadline and is stored only now
+    expect(await submitAnswer(b.token, { idx: 0, payload: correctPayload(k), requestId: "b", clientElapsedMs: 19_000 }, { nowMs: deadline + 4000 })).toEqual({ status: "accepted" });
+    // after grace + settle the first read writes the end, and the table it shows includes her answer
+    const ra = await state(a.token, deadline + ANSWER_GRACE_MS + ANSWER_SETTLE_MS + 1);
+    const rb = await state(b.token, deadline + ANSWER_GRACE_MS + ANSWER_SETTLE_MS + 2);
+    expect(ra.phase).toBe("reveal");
+    expect(rb.result).toMatchObject({ correct: true, rank: 2, players: 2 });
+    expect(ra.result).toMatchObject({ rank: 1, gapToNext: null });
+    expect(rb.result?.gapToNext).toBe(ra.score - rb.score);
+    const ended = await c.query<{ n: string }>("SELECT count(*)::text AS n FROM game_questions WHERE game_id = $1 AND ended_at IS NOT NULL", [g.id]);
+    expect(ended.rows[0]?.n).toBe("1"); // written once
+  });
+
+  it("place and gap: ties share a place, the gap is to the next higher score", () => {
+    const scores = [1800, 1200, 1200, 900, 0];
+    expect(placeIn(scores, 1800)).toEqual({ rank: 1, gap: null, players: 5 });
+    expect(placeIn(scores, 1200)).toEqual({ rank: 2, gap: 600, players: 5 });
+    expect(placeIn(scores, 900)).toEqual({ rank: 4, gap: 300, players: 5 });
+    expect(placeIn(scores, 0)).toEqual({ rank: 5, gap: 900, players: 5 });
+    expect(placeIn([], 0)).toEqual({ rank: 1, gap: null, players: 0 });
+  });
+
   it("no answer keys reach the phone while a question runs; the result comes after", async () => {
     const g = await makeGame();
     const a = await join(g.code, "Аня");
@@ -269,6 +316,7 @@ describe("answers and points", () => {
     expect(mid.result).toBeNull();
 
     expect((await submitAnswer(b.token, { idx: 0, payload: { kind: "choice", indexes: [0] }, requestId: "b0" }, { nowMs: T + 2000 }))?.status).toBe("accepted");
+    await allAnsweredChecksIdle(); // the end is written right after the last answer (in the background)
     // everyone answered -> the question ends early, results appear
     const ra = await state(a.token, T + 2100);
     const rb = await state(b.token, T + 2100);
@@ -411,7 +459,7 @@ describe("answers and points", () => {
     const v = await state(back.token, T + 5000);
     expect(v).toMatchObject({ phase: "question", answered: true });
     expect(await playerState(a.token, T + 5000)).toBeNull(); // the old token is retired
-    const after = await state(back.token, T + 26_000);
+    const after = await state(back.token, T + 28_000);
     expect(after.phase).toBe("reveal");
     expect(after.result?.correct).toBe(true);
     expect(after.score).toBeGreaterThan(900);
@@ -431,15 +479,15 @@ describe("host steps (lobby and basic flow)", () => {
     expect([s1.ok, s2.ok].sort()).toEqual([false, true]);
     expect((await nextStep(A, g2.id, T + 1000)).ok).toBe(false); // question still running
     expect((await startGame(B, g2.id, T)).ok).toBe(false); // someone else's game
-    const view = await hostGameState(A, g2.id, T + 26_000);
+    const view = await hostGameState(A, g2.id, T + 28_000);
     expect(view?.phase).toBe("reveal");
     expect(view?.correctAnswer).toEqual({ kind: "choice", indexes: [1] });
     expect(await hostGameState(B, g2.id, T)).toBeNull();
     // walk to the end
-    let now = T + 26_000;
+    let now = T + 28_000;
     for (let i = 1; i < QUESTIONS.length; i++) {
       expect((await nextStep(A, g2.id, now)).ok).toBe(true);
-      now += 26_000;
+      now += 28_000;
     }
     expect((await nextStep(A, g2.id, now)).ok).toBe(true); // finish
     const end = await hostGameState(A, g2.id, now);

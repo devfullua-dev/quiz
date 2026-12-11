@@ -125,12 +125,14 @@ export class Bot {
     return new Promise((resolve) => {
       if (ms <= 0 || this.stopped()) return resolve();
       const t = setTimeout(done, ms);
+      const signal = this.o.signal;
       const onAbort = () => done();
       function done() {
         clearTimeout(t);
+        signal?.removeEventListener("abort", onAbort); // never leave listeners piling up on a shared signal
         resolve();
       }
-      this.o.signal?.addEventListener("abort", onAbort, { once: true });
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 

@@ -7,7 +7,8 @@ import { useEffect, useRef, useState } from "react";
  * travels in the Authorization header, never in the URL), reconnecting with backoff — after an
  * instance dies the load balancer sends the reconnect to the other one.
  *
- * Signals only say "something changed"; the page then re-reads its state. Polling stays on as a
+ * Signals only say "something changed"; the page then re-reads its state. Other events (the phone's
+ * `question` push) go to `onEvent` as parsed JSON. Polling stays on as a
  * safety net: slow (10 s) while the stream is up and the server's bus reaches all instances,
  * fast (1 s) when the stream is down or the server reports bus "local" (Redis unavailable).
  */
@@ -23,13 +24,20 @@ export interface LiveState {
   pollMs: number;
 }
 
-export function useLive(url: string | null, headers: Record<string, string> | null, onChange: () => void | Promise<void>): LiveState {
+export function useLive(
+  url: string | null,
+  headers: Record<string, string> | null,
+  onChange: () => void | Promise<void>,
+  onEvent?: (event: string, data: unknown) => void,
+): LiveState {
   const [connected, setConnected] = useState(false);
   const [busMode, setBusMode] = useState<BusMode | null>(null);
   const cb = useRef(onChange);
+  const ev = useRef(onEvent);
   useEffect(() => {
     cb.current = onChange;
-  }, [onChange]);
+    ev.current = onEvent;
+  }, [onChange, onEvent]);
   const headerKey = JSON.stringify(headers ?? {});
 
   useEffect(() => {
@@ -51,7 +59,8 @@ export function useLive(url: string | null, headers: Record<string, string> | nu
       }
       if (d.bus) setBusMode(d.bus);
       if (event === "hello") void fire(); // (re)connected: catch up on anything missed meanwhile
-      if (event === "change") void fire();
+      else if (event === "change") void fire();
+      else if (event !== "bus" && event !== "ping") ev.current?.(event, d);
     };
 
     (async () => {
