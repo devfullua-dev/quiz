@@ -313,7 +313,8 @@ async function tryStep(
                   question_started_at = question_started_at + (SELECT pause_len FROM p), ${TOUCH}
            WHERE id = $1 AND EXISTS (SELECT 1 FROM p) RETURNING state_version
          ), v AS (
-           UPDATE question_views SET shown_at = shown_at + (SELECT pause_len FROM p)
+           UPDATE question_views SET shown_at = shown_at + (SELECT pause_len FROM p),
+                  paused_ms = paused_ms + (extract(epoch FROM (SELECT pause_len FROM p)) * 1000)::int
            WHERE game_id = $1 AND idx = (SELECT current_idx FROM p) AND EXISTS (SELECT 1 FROM g)
          ), q AS (
            UPDATE game_questions SET deadline_at = to_timestamp(($5 + (SELECT paused_remaining_ms FROM p)) / 1000.0)

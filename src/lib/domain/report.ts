@@ -1,5 +1,5 @@
 import { db, streamRows } from "../db";
-import type { GameStatus } from "./engine";
+import { revealAnswer, type GameStatus, type RevealedAnswer } from "./engine";
 import type { AnswerPayload, CorrectKey, QuestionKind } from "./questions";
 
 /** Game report for its host (/games/[id]) and the streaming CSV export of every answer. */
@@ -19,6 +19,7 @@ export interface GameSummary {
 }
 
 export interface ReportPlayer {
+  id: number;
   rank: number | null;
   name: string;
   score: number;
@@ -36,15 +37,46 @@ export interface ReportQuestion {
   correct: number;
   avgElapsedMs: number | null;
   avgPoints: number | null;
+  /** Displayed options (for `order`: in the order the phones showed them). */
+  options: string[];
+  /** Only once the question has ended (a running question keeps its key and votes hidden). */
+  correctAnswer: RevealedAnswer | null;
+  /** How the answers split: per option (single/multi), per value (number) or per ordering (order). */
+  distribution: DistributionRow[] | null;
+}
+
+export interface DistributionRow {
+  /** Option index (single/multi) or a whole answer (number/order). */
+  answer: { kind: "option"; index: number } | { kind: "payload"; payload: AnswerPayload };
+  count: number;
+  correct: boolean;
+}
+
+/** One cell of the participant x question matrix. */
+export interface ReportAnswer {
+  playerId: number;
+  idx: number;
+  payload: AnswerPayload;
+  correct: boolean;
+  points: number;
+  elapsedMs: number;
 }
 
 export interface GameReport {
   game: GameSummary;
   players: ReportPlayer[];
   questions: ReportQuestion[];
+  /** Answers of the participants on this page of the matrix (`playerPage`). */
+  answers: ReportAnswer[];
+  page: { index: number; size: number; pages: number };
 }
 
-export async function gameReport(hostId: number, gameId: number): Promise<GameReport | null> {
+/** Participants per page of the answers matrix (a game may have 1 500 of them). */
+export const REPORT_PAGE_SIZE = 200;
+/** Different numbers / orderings listed per question; the rest are summed up as "other". */
+export const DISTRIBUTION_TOP = 12;
+
+export async function gameReport(hostId: number, gameId: number, playerPage = 0): Promise<GameReport | null> {
   const games = await db.read<GameSummary>(
     "report.game",
     `SELECT g.id, g.title, g.code, g.status, g.created_at AS "createdAt", g.started_at AS "startedAt", g.finished_at AS "finishedAt",
@@ -60,24 +92,73 @@ export async function gameReport(hostId: number, gameId: number): Promise<GameRe
   const [players, questions] = await Promise.all([
     db.read<ReportPlayer>(
       "report.players",
-      `SELECT CASE WHEN p.kicked_at IS NULL THEN rank() OVER (PARTITION BY p.kicked_at IS NULL ORDER BY p.score DESC)::int END AS rank,
+      `SELECT p.id, CASE WHEN p.kicked_at IS NULL THEN rank() OVER (PARTITION BY p.kicked_at IS NULL ORDER BY p.score DESC)::int END AS rank,
               p.name, p.score, p.correct_count AS correct,
               (SELECT count(*)::int FROM answers a WHERE a.player_id = p.id) AS answered, p.kicked_at IS NOT NULL AS kicked
        FROM players p WHERE p.game_id = $1
        ORDER BY p.kicked_at IS NOT NULL, p.score DESC, p.joined_at, p.id`,
       [gameId],
     ),
-    db.read<ReportQuestion>(
+    db.read<QuestionRow>(
       "report.questions",
-      `SELECT gq.idx, gq.kind, gq.text, gq.time_limit_sec AS "timeLimitSec",
+      `SELECT gq.idx, gq.kind, gq.text, gq.time_limit_sec AS "timeLimitSec", gq.options, gq.correct AS key,
+              (gq.ended_at IS NOT NULL OR g.status = 'finished') AS ended,
               count(a.id)::int AS answered, count(a.id) FILTER (WHERE a.is_correct)::int AS correct,
               round(avg(a.elapsed_ms))::int AS "avgElapsedMs", round(avg(a.points))::int AS "avgPoints"
-       FROM game_questions gq LEFT JOIN answers a ON a.game_id = gq.game_id AND a.idx = gq.idx
-       WHERE gq.game_id = $1 GROUP BY gq.idx, gq.kind, gq.text, gq.time_limit_sec ORDER BY gq.idx`,
+       FROM game_questions gq JOIN games g ON g.id = gq.game_id
+       LEFT JOIN answers a ON a.game_id = gq.game_id AND a.idx = gq.idx
+       WHERE gq.game_id = $1 GROUP BY gq.idx, gq.kind, gq.text, gq.time_limit_sec, gq.options, gq.correct, gq.ended_at, g.status ORDER BY gq.idx`,
       [gameId],
     ),
   ]);
-  return { game, players, questions };
+  // How the answers split: grouped by identical payload in SQL, folded per kind below.
+  const groups = await db.read<{ idx: number; payload: AnswerPayload; n: number; correct: boolean }>(
+    "report.distribution",
+    `SELECT idx, payload, count(*)::int AS n, bool_or(is_correct) AS correct FROM answers WHERE game_id = $1 GROUP BY idx, payload`,
+    [gameId],
+  );
+  const pages = Math.max(1, Math.ceil(players.length / REPORT_PAGE_SIZE));
+  const index = Math.min(Math.max(0, Math.floor(playerPage)), pages - 1);
+  const pageIds = players.slice(index * REPORT_PAGE_SIZE, (index + 1) * REPORT_PAGE_SIZE).map((p) => p.id);
+  const answers =
+    pageIds.length === 0
+      ? []
+      : await db.read<ReportAnswer>(
+          "report.answers",
+          `SELECT player_id AS "playerId", idx, payload, is_correct AS correct, points, elapsed_ms AS "elapsedMs"
+           FROM answers WHERE game_id = $1 AND player_id = ANY($2::int[])`,
+          [gameId, pageIds],
+        );
+  return {
+    game,
+    players,
+    questions: questions.map((q) => toReportQuestion(q, groups.filter((g) => g.idx === q.idx))),
+    answers,
+    page: { index, size: REPORT_PAGE_SIZE, pages },
+  };
+}
+
+interface QuestionRow extends Omit<ReportQuestion, "correctAnswer" | "distribution"> {
+  key: CorrectKey;
+  ended: boolean;
+}
+
+/** Fold identical answers into the per-kind distribution (hidden while the question is running). */
+export function toReportQuestion(q: QuestionRow, groups: { payload: AnswerPayload; n: number; correct: boolean }[]): ReportQuestion {
+  const { key, ended, ...rest } = q;
+  if (!ended) return { ...rest, correctAnswer: null, distribution: null };
+  let distribution: DistributionRow[];
+  if (q.kind === "single" || q.kind === "multi") {
+    const counts = q.options.map(() => 0);
+    for (const g of groups) if (g.payload.kind === "choice") for (const i of g.payload.indexes) if (i in counts) counts[i] = (counts[i] ?? 0) + g.n;
+    const right = Array.isArray(key) ? key : [];
+    distribution = counts.map((count, index) => ({ answer: { kind: "option", index }, count, correct: right.includes(index) }));
+  } else {
+    distribution = [...groups]
+      .sort((a, b) => b.n - a.n || Number(b.correct) - Number(a.correct))
+      .map((g) => ({ answer: { kind: "payload", payload: g.payload }, count: g.n, correct: g.correct }));
+  }
+  return { ...rest, correctAnswer: revealAnswer(key), distribution };
 }
 
 export interface MyGame {

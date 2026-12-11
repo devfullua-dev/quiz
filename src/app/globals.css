@@ -165,3 +165,16 @@ main.screen .tag { background: #2e2c5c; color: #d9d6ff; font-size: 1rem; }
 .live-dot.on { background: #1e7a35; }
 .live-dot.degraded { background: #d08a00; }
 .live-dot.off { background: #b3261e; }
+
+/* game report: distribution and the participant x question matrix */
+.report-q h3 { margin: 0 0 6px; font-size: 1rem; }
+.dist { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.dist li { display: grid; grid-template-columns: minmax(120px, 2fr) 3fr 48px; align-items: center; gap: 8px; }
+.dist-bar { height: 12px; background: var(--line); border-radius: 6px; min-width: 2px; }
+.dist li.ok .dist-bar { background: #1e7a35; }
+.dist-count { text-align: right; font-variant-numeric: tabular-nums; }
+.table-scroll { overflow-x: auto; }
+.matrix td.ok { background: rgba(30, 122, 53, 0.08); }
+.matrix td.bad { background: rgba(179, 38, 30, 0.06); }
+.matrix td { white-space: nowrap; }
+.pager { gap: 10px; margin-bottom: 24px; }

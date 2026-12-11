@@ -18,6 +18,18 @@ export const ANSWER_GRACE_MS = 5_000;
 export const ANSWER_SETTLE_MS = 2_000;
 /** Tolerance when comparing the phone's monotonic elapsed time with the server's view. */
 export const ELAPSED_TOLERANCE_MS = 250;
+/**
+ * Speed points count from the moment the question reached this participant, but from no later than
+ * this much after the question started for the room. The question is public from its start (big
+ * screen, other phones), so a participant who requests it late — e.g. after reading it on
+ * /api/screen — gains at most this much, and a slow delivery costs at most this much.
+ */
+export const DELIVERY_ALLOWANCE_MS = 1_500;
+
+/** The instant speed points are measured from (server clock). */
+export function scoringStartMs(shownMs: number, startedMs: number): number {
+  return Math.min(shownMs, startedMs + DELIVERY_ALLOWANCE_MS);
+}
 
 export type GameStatus = "lobby" | "question" | "reveal" | "paused" | "finished";
 /** `closing`: time is up, but answers still in flight (≤ grace) are accepted; keys stay hidden. */
@@ -68,14 +80,25 @@ export type TimeVerdict =
  *    (a phone whose clock lags cannot stretch the window);
  *  - correct answers already revealed (everyone answered)        -> reject.
  */
-export function judgeTime(i: { receivedMs: number; shownMs: number; deadlineMs: number; clientElapsedMs: number | null; revealed: boolean }): TimeVerdict {
+export function judgeTime(i: {
+  receivedMs: number;
+  /** First delivery to this participant, in GAME time (shifted forward by every pause after it). */
+  shownMs: number;
+  deadlineMs: number;
+  /** Phone's monotonic time from seeing the question to the tap — it keeps running through a pause. */
+  clientElapsedMs: number | null;
+  /** Total pause after the delivery: turns the phone's claim into game time. */
+  pausedMs?: number;
+  revealed: boolean;
+}): TimeVerdict {
   if (i.revealed) return { accept: false, note: "revealed" };
   if (i.receivedMs <= i.deadlineMs) return { accept: true, note: "in_time" };
   if (i.receivedMs > i.deadlineMs + ANSWER_GRACE_MS) return { accept: false, note: "after_grace" };
   if (i.clientElapsedMs === null) return { accept: false, note: "no_elapsed_claim" };
-  const realElapsed = i.receivedMs - i.shownMs;
-  if (i.clientElapsedMs < 0 || i.clientElapsedMs > realElapsed + ELAPSED_TOLERANCE_MS) return { accept: false, note: "implausible_elapsed" };
-  if (i.shownMs + i.clientElapsedMs > i.deadlineMs) return { accept: false, note: "tapped_after_deadline" };
+  const gameElapsedClaim = i.clientElapsedMs - (i.pausedMs ?? 0);
+  const realElapsed = i.receivedMs - i.shownMs; // game time since delivery (shown_at was shifted by the pauses)
+  if (gameElapsedClaim < 0 || gameElapsedClaim > realElapsed + ELAPSED_TOLERANCE_MS) return { accept: false, note: "implausible_elapsed" };
+  if (i.shownMs + gameElapsedClaim > i.deadlineMs) return { accept: false, note: "tapped_after_deadline" };
   return { accept: true, note: "grace" };
 }
 

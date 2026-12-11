@@ -326,7 +326,7 @@ describe("answers and points", () => {
     expect(rb.result?.gapToNext).toBe(ra.score);
   });
 
-  it("points come from the time the SERVER measured since this participant first saw the question", async () => {
+  it("points come from the time the SERVER measured since this participant first saw the question (at most 1.5 s after the start)", async () => {
     const g = await makeGame();
     const a = await join(g.code, "Швидка");
     const b = await join(g.code, "Повільний");
@@ -337,7 +337,9 @@ describe("answers and points", () => {
     await state(b.token, T + 1000);
     await state(c2.token, T + 8000); // C's phone only got it after 8 s (poor network)
     const k = await keyOf(g.id, 0);
-    // A answers 2 s after seeing it (speed 0.9), B after 10 s (0.5), C 2 s after HIS delivery
+    // A answers 2 s after seeing it (speed 0.9), B after 10 s (0.5), C 2 s after HIS delivery — but his
+    // delivery counts as no later than start + 1.5 s: a late fetch is indistinguishable from reading the
+    // question on the public big screen first (DELIVERY_ALLOWANCE_MS), so C is timed 8.5 s.
     // The phones' wall clocks are off by +5 min / -5 min: it must change nothing.
     await submitAnswer(a.token, { idx: 0, payload: correctPayload(k), requestId: "a", clientTs: T + 300_000 }, { nowMs: T + 3000 });
     await submitAnswer(b.token, { idx: 0, payload: correctPayload(k), requestId: "b", clientTs: T - 300_000 }, { nowMs: T + 11_000 });
@@ -348,7 +350,7 @@ describe("answers and points", () => {
     expect(rows.map((r) => [r.name, r.elapsed_ms, r.points])).toEqual([
       ["Швидка", 2000, 950],
       ["Повільний", 10_000, 750],
-      ["Сонько", 2000, 950],
+      ["Сонько", 8500, 788],
     ]);
     expect(Number(rows[0]?.client_ts)).toBe(T + 300_000); // stored only for diagnostics
   });

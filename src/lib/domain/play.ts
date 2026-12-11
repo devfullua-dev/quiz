@@ -4,7 +4,7 @@ import { publishGame } from "../bus";
 import { db, isUniqueViolation } from "../db";
 import { log } from "../log";
 import { isLimited, recordFailure } from "../ratelimit";
-import { cleanName, effectivePhase, judgeTime, nameKey, parsePayload, questionDue, revealAnswer, type GameStatus } from "./engine";
+import { cleanName, effectivePhase, judgeTime, nameKey, parsePayload, questionDue, revealAnswer, scoringStartMs, type GameStatus } from "./engine";
 import { evaluate, type CorrectKey, type QuestionKind } from "./questions";
 import { AUTO_FINISH_MS, autoFinish } from "./host";
 import { score } from "./scoring";
@@ -220,6 +220,7 @@ interface AnswerRow {
   correct: CorrectKey | null;
   time_limit_sec: number | null;
   shown_ms: string | null;
+  paused_ms: number | null;
   existing_request: string | null;
   has_existing: boolean;
   prev_correct: boolean | null;
@@ -231,7 +232,7 @@ SELECT p.id AS pid, p.kicked_at IS NOT NULL AS kicked, g.id AS game_id, g.status
        (extract(epoch FROM g.question_deadline_at) * 1000)::bigint::text AS deadline_ms,
        (extract(epoch FROM g.question_started_at) * 1000)::bigint::text AS started_ms,
        gq.kind, gq.options, gq.correct, gq.time_limit_sec,
-       (extract(epoch FROM v.shown_at) * 1000)::bigint::text AS shown_ms,
+       (extract(epoch FROM v.shown_at) * 1000)::bigint::text AS shown_ms, v.paused_ms,
        a.request_id AS existing_request, a.id IS NOT NULL AS has_existing,
        pa.is_correct AS prev_correct, pa.streak AS prev_streak
 FROM players p
@@ -282,15 +283,19 @@ export async function submitAnswer(token: string, input: unknown, ctx: { nowMs: 
     }
     const deadlineMs = Number(r.deadline_ms);
     // Never seen the question (answering blind)? Their time starts at the question start.
-    const shownMs = r.shown_ms !== null ? Number(r.shown_ms) : Number(r.started_ms);
-    const verdict = judgeTime({ receivedMs: ctx.nowMs, shownMs, deadlineMs, clientElapsedMs: clientElapsed, revealed: false }); // status is still 'question': results are not out
+    const startedMs = Number(r.started_ms);
+    const shownMs = r.shown_ms !== null ? Number(r.shown_ms) : startedMs;
+    // status is still 'question': results are not out. The phone's timer ran through pauses after delivery.
+    const verdict = judgeTime({ receivedMs: ctx.nowMs, shownMs, deadlineMs, clientElapsedMs: clientElapsed, pausedMs: r.paused_ms ?? 0, revealed: false });
     if (!verdict.accept) return reject("too_late", verdict.note);
     const payload = parsePayload(r.kind, (r.options ?? []).length, b.payload);
     if (!payload) return reject("invalid", "malformed_payload");
 
     const ev = evaluate({ kind: r.kind, options: r.options ?? [], correct: r.correct as CorrectKey }, payload);
     const prevStreak = r.prev_correct === true ? (r.prev_streak ?? 0) : 0;
-    const elapsedMs = Math.max(0, ctx.nowMs - shownMs);
+    // Speed: from the delivery, but no later than DELIVERY_ALLOWANCE_MS after the question started for
+    // everyone — reading the question elsewhere (big screen) and fetching it late buys nothing more.
+    const elapsedMs = Math.max(0, ctx.nowMs - scoringStartMs(shownMs, startedMs));
     const s = score({ correct: ev.correct, closeness: ev.closeness, elapsedMs, limitMs: (r.time_limit_sec ?? 0) * 1000, prevStreak });
     // The lookup above saw the question open, but a host step (close / pause / finish) may have
     // committed since (the storage write delay alone is 250 ms). The insert re-checks the game row
